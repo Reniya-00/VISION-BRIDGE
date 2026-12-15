@@ -980,6 +980,7 @@ with st.sidebar:
             "Attendance Records",
             "Unknown Visitors",
             "Analytics",
+            "Crowd Heatmap",
             "System Health"
         ],
         label_visibility="collapsed"
@@ -1715,6 +1716,17 @@ elif page == "Analytics":
             fig3,
             use_container_width=True
         )
+
+
+# ============================================================
+# 15b. CROWD HEATMAP (supermarket)
+# ============================================================
+
+elif page == "Crowd Heatmap":
+
+    from crowd_page import render_crowd_heatmap_page
+
+    render_crowd_heatmap_page(get_connection)
 
 
 # ============================================================

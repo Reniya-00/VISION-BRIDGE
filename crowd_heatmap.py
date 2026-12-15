@@ -1,0 +1,438 @@
+"""
+VisionBridge - Supermarket Crowd Heatmap (v1)
+
+Finds people in a recorded store video with a general pretrained model
+(RF-DETR, Apache-2.0), tracks them (Supervision ByteTrack, MIT) and builds:
+
+- a heatmap of where people stood (blue = quiet, red = crowded)
+- a people-count-over-time timeline
+- per-zone visitors and average dwell time
+
+Only foot positions and anonymous track numbers are used. No faces, no identities.
+
+This file has no Streamlit code, so it can be tested and reused on its own.
+"""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+import cv2
+import numpy as np
+
+
+# ============================================================
+# 1. SMALL HELPERS (pure functions, unit tested)
+# ============================================================
+
+def foot_points(xyxy: np.ndarray) -> np.ndarray:
+    """Bottom-centre of each box = where the person stands. Returns (N, 2) int array."""
+
+    if len(xyxy) == 0:
+        return np.zeros((0, 2), dtype=int)
+
+    xyxy = np.asarray(xyxy, dtype=float)
+    x = (xyxy[:, 0] + xyxy[:, 2]) / 2.0
+    y = xyxy[:, 3]
+
+    return np.stack([x, y], axis=1).round().astype(int)
+
+
+def accumulate_heat(heat: np.ndarray, points: np.ndarray) -> None:
+    """Add 1 to the heat grid at every point. Points outside the frame are clipped to the edge."""
+
+    if len(points) == 0:
+        return
+
+    height, width = heat.shape
+    xs = np.clip(points[:, 0], 0, width - 1)
+    ys = np.clip(points[:, 1], 0, height - 1)
+
+    np.add.at(heat, (ys, xs), 1.0)
+
+
+def render_heatmap(
+    heat: np.ndarray,
+    background: np.ndarray,
+    alpha: float = 0.55,
+) -> np.ndarray:
+    """Blur the heat grid, colour it (blue -> red) and blend it over the background frame (BGR)."""
+
+    height, width = heat.shape
+
+    # Blur size scales with the frame so a "person" spreads to a visible blob.
+    kernel = int(max(width, height) * 0.06) | 1
+    blurred = cv2.GaussianBlur(heat.astype(np.float32), (kernel, kernel), 0)
+
+    if blurred.max() <= 0:
+        return background.copy()
+
+    normalised = (blurred / blurred.max() * 255).astype(np.uint8)
+    coloured = cv2.applyColorMap(normalised, cv2.COLORMAP_JET)
+
+    blended = cv2.addWeighted(background, 1 - alpha, coloured, alpha, 0)
+
+    # Keep the plain store image where there was (almost) no one.
+    mask = normalised < 10
+    blended[mask] = background[mask]
+
+    return blended
+
+
+# ============================================================
+# 2. ZONES
+# ============================================================
+
+@dataclass
+class Zone:
+    name: str
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+    def contains(self, points: np.ndarray) -> np.ndarray:
+        """Boolean array: which points are inside this rectangle."""
+
+        if len(points) == 0:
+            return np.zeros(0, dtype=bool)
+
+        return (
+            (points[:, 0] >= self.x1) & (points[:, 0] <= self.x2) &
+            (points[:, 1] >= self.y1) & (points[:, 1] <= self.y2)
+        )
+
+
+def parse_zones(text: str, width: int, height: int) -> list[Zone]:
+    """
+    One zone per line, as percentages of the frame:
+
+        Entrance: 0, 0, 30, 40
+        Checkout: 60, 70, 100, 100
+
+    (left, top, right, bottom). Blank lines are ignored.
+    Raises ValueError with the bad line if something is wrong.
+    """
+
+    zones: list[Zone] = []
+
+    for line_number, raw in enumerate(text.splitlines(), start=1):
+
+        line = raw.strip()
+
+        if not line:
+            continue
+
+        if ":" not in line:
+            raise ValueError(
+                f"Line {line_number}: '{line}' - use 'Name: left, top, right, bottom'"
+            )
+
+        name, numbers = line.split(":", 1)
+        name = name.strip()
+
+        try:
+            values = [float(v) for v in numbers.split(",")]
+        except ValueError:
+            raise ValueError(f"Line {line_number}: numbers must be like 0, 0, 30, 40")
+
+        if not name or len(values) != 4:
+            raise ValueError(
+                f"Line {line_number}: need a name and 4 numbers (left, top, right, bottom)"
+            )
+
+        left, top, right, bottom = values
+
+        if not (0 <= left < right <= 100 and 0 <= top < bottom <= 100):
+            raise ValueError(
+                f"Line {line_number}: numbers are percentages 0-100, "
+                "and left < right, top < bottom"
+            )
+
+        zones.append(Zone(
+            name=name,
+            x1=int(left / 100 * width),
+            y1=int(top / 100 * height),
+            x2=int(right / 100 * width),
+            y2=int(bottom / 100 * height),
+        ))
+
+    names = [z.name for z in zones]
+
+    if len(names) != len(set(names)):
+        raise ValueError("Zone names must be different from each other")
+
+    return zones
+
+
+class ZoneCounter:
+    """Counts unique visitors and seconds spent per zone, using tracker IDs."""
+
+    def __init__(self, zones: list[Zone]):
+        self.zones = zones
+        self.visitors = {z.name: set() for z in zones}
+        self.seconds = {z.name: {} for z in zones}
+
+    def update(self, tracker_ids: np.ndarray, points: np.ndarray, seconds_per_step: float) -> None:
+
+        for zone in self.zones:
+
+            inside = zone.contains(points)
+
+            for track_id in np.asarray(tracker_ids)[inside]:
+                track_id = int(track_id)
+                self.visitors[zone.name].add(track_id)
+                spent = self.seconds[zone.name]
+                spent[track_id] = spent.get(track_id, 0.0) + seconds_per_step
+
+    def stats(self) -> list[dict]:
+
+        rows = []
+
+        for zone in self.zones:
+
+            per_person = self.seconds[zone.name]
+            visitors = len(self.visitors[zone.name])
+            total = sum(per_person.values())
+
+            rows.append({
+                "zone": zone.name,
+                "visitors": visitors,
+                "avg_dwell_s": round(total / visitors, 1) if visitors else 0.0,
+                "total_person_seconds": round(total, 1),
+            })
+
+        return rows
+
+
+def draw_zones(image: np.ndarray, zones: list[Zone]) -> np.ndarray:
+    """Draw zone rectangles and names on a copy of the image (for preview)."""
+
+    out = image.copy()
+
+    for zone in zones:
+        cv2.rectangle(out, (zone.x1, zone.y1), (zone.x2, zone.y2), (255, 255, 255), 2)
+        cv2.putText(
+            out, zone.name, (zone.x1 + 6, zone.y1 + 24),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2,
+        )
+
+    return out
+
+
+def summarize_timeline(timeline: list[tuple[float, int]]) -> dict:
+    """Peak count, when it happened, and average count."""
+
+    if not timeline:
+        return {"peak_count": 0, "peak_time_s": 0.0, "avg_count": 0.0}
+
+    peak_time, peak_count = max(timeline, key=lambda item: item[1])
+    average = sum(count for _, count in timeline) / len(timeline)
+
+    return {
+        "peak_count": int(peak_count),
+        "peak_time_s": round(float(peak_time), 1),
+        "avg_count": round(average, 1),
+    }
+
+
+# ============================================================
+# 3. PERSON DETECTOR (RF-DETR, general pretrained, no training)
+# ============================================================
+
+class PersonDetector:
+    """
+    Wraps a pretrained RF-DETR model and returns only people.
+    size: "nano", "small", "medium" or "base" (bigger = more accurate, slower).
+    The model weights download automatically the first time.
+    """
+
+    def __init__(self, size: str = "base", threshold: float = 0.4):
+
+        import rfdetr
+        from rfdetr.util.coco_classes import COCO_CLASSES
+
+        model_classes = {
+            "nano": "RFDETRNano",
+            "small": "RFDETRSmall",
+            "medium": "RFDETRMedium",
+            "base": "RFDETRBase",
+        }
+
+        if size not in model_classes:
+            raise ValueError(f"size must be one of {list(model_classes)}")
+
+        self.model = getattr(rfdetr, model_classes[size])()
+        self.threshold = threshold
+
+        person_ids = [cid for cid, name in COCO_CLASSES.items() if name == "person"]
+        self.person_class_id = person_ids[0] if person_ids else 1
+
+    def detect(self, frame_bgr: np.ndarray):
+        """Returns supervision.Detections containing only people."""
+
+        frame_rgb = frame_bgr[:, :, ::-1].copy()
+        detections = self.model.predict(frame_rgb, threshold=self.threshold)
+
+        return detections[detections.class_id == self.person_class_id]
+
+
+# ============================================================
+# 4. FULL VIDEO ANALYSIS
+# ============================================================
+
+@dataclass
+class AnalysisResult:
+    output_dir: Path
+    duration_s: float
+    frames_processed: int
+    unique_people: int
+    peak_count: int
+    peak_time_s: float
+    avg_count: float
+    timeline: list[tuple[float, int]] = field(default_factory=list)
+    zone_rows: list[dict] = field(default_factory=list)
+
+    @property
+    def heatmap_path(self) -> Path:
+        return self.output_dir / "heatmap.png"
+
+    @property
+    def video_path(self) -> Path:
+        return self.output_dir / "annotated.mp4"
+
+    @property
+    def timeline_csv(self) -> Path:
+        return self.output_dir / "timeline.csv"
+
+    @property
+    def zones_csv(self) -> Path:
+        return self.output_dir / "zones.csv"
+
+
+def read_first_frame(video_path: str | Path) -> np.ndarray:
+    """First frame of the video (BGR), for previews and zone drawing."""
+
+    capture = cv2.VideoCapture(str(video_path))
+    ok, frame = capture.read()
+    capture.release()
+
+    if not ok:
+        raise ValueError("Could not read the video. Is it a valid mp4/avi/mov file?")
+
+    return frame
+
+
+def analyze_video(
+    video_path: str | Path,
+    detector: PersonDetector,
+    output_dir: str | Path,
+    frame_stride: int = 5,
+    zones_text: str = "",
+    progress_cb: Optional[Callable[[float], None]] = None,
+) -> AnalysisResult:
+    """
+    Process every `frame_stride`-th frame of the video and write:
+    heatmap.png, annotated.mp4, timeline.csv, zones.csv into output_dir.
+    """
+
+    import supervision as sv
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    frame_stride = max(1, int(frame_stride))
+
+    info = sv.VideoInfo.from_video_path(str(video_path))
+    fps = info.fps or 25
+    seconds_per_step = frame_stride / fps
+    total_steps = max(1, (info.total_frames or 1) // frame_stride)
+
+    zones = parse_zones(zones_text, info.width, info.height)
+    zone_counter = ZoneCounter(zones)
+
+    heat = np.zeros((info.height, info.width), dtype=np.float32)
+    timeline: list[tuple[float, int]] = []
+    all_ids: set[int] = set()
+    background = None
+
+    tracker = sv.ByteTrack(frame_rate=max(1, round(fps / frame_stride)))
+    box_annotator = sv.BoxAnnotator(thickness=2)
+    label_annotator = sv.LabelAnnotator(text_scale=0.5)
+
+    out_info = sv.VideoInfo(
+        width=info.width,
+        height=info.height,
+        fps=max(1, round(fps / frame_stride)),
+    )
+
+    frames = sv.get_video_frames_generator(str(video_path), stride=frame_stride)
+
+    with sv.VideoSink(str(output_dir / "annotated.mp4"), out_info) as sink:
+
+        for step, frame in enumerate(frames):
+
+            if background is None:
+                background = frame.copy()
+
+            detections = detector.detect(frame)
+            detections = tracker.update_with_detections(detections)
+
+            points = foot_points(detections.xyxy)
+            accumulate_heat(heat, points)
+
+            t = step * seconds_per_step
+            timeline.append((t, len(detections)))
+
+            if detections.tracker_id is not None and len(detections):
+                all_ids.update(int(i) for i in detections.tracker_id)
+                zone_counter.update(detections.tracker_id, points, seconds_per_step)
+
+            labels = (
+                [f"#{int(i)}" for i in detections.tracker_id]
+                if detections.tracker_id is not None else []
+            )
+
+            annotated = draw_zones(frame, zones)
+            annotated = box_annotator.annotate(annotated, detections)
+            if labels:
+                annotated = label_annotator.annotate(annotated, detections, labels=labels)
+            sink.write_frame(annotated)
+
+            if progress_cb:
+                progress_cb(min(1.0, (step + 1) / total_steps))
+
+    if background is None:
+        raise ValueError("The video has no frames.")
+
+    heatmap_image = draw_zones(render_heatmap(heat, background), zones)
+    cv2.imwrite(str(output_dir / "heatmap.png"), heatmap_image)
+
+    with open(output_dir / "timeline.csv", "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["time_s", "people"])
+        writer.writerows((round(t, 2), c) for t, c in timeline)
+
+    zone_rows = zone_counter.stats()
+
+    with open(output_dir / "zones.csv", "w", newline="") as f:
+        writer = csv.DictWriter(
+            f, fieldnames=["zone", "visitors", "avg_dwell_s", "total_person_seconds"]
+        )
+        writer.writeheader()
+        writer.writerows(zone_rows)
+
+    summary = summarize_timeline(timeline)
+
+    return AnalysisResult(
+        output_dir=output_dir,
+        duration_s=round(len(timeline) * seconds_per_step, 1),
+        frames_processed=len(timeline),
+        unique_people=len(all_ids),
+        timeline=timeline,
+        zone_rows=zone_rows,
+        **summary,
+    )

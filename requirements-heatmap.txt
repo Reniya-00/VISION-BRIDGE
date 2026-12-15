@@ -1,0 +1,4 @@
+# Extra packages for the Crowd Heatmap page (on top of the attendance app's packages)
+rfdetr
+supervision
+pytest
