@@ -321,6 +321,40 @@ class AnalysisResult:
         return self.output_dir / "zones.csv"
 
 
+class _Tracker:
+    """
+    Gives each person a number that stays the same across frames.
+    Uses the `trackers` package (Supervision 0.33+) or the old `sv.ByteTrack`.
+    People not confirmed yet get tracker_id -1.
+    """
+
+    def __init__(self, frame_rate: float, threshold: float):
+
+        try:
+            from trackers import ByteTrackTracker
+
+            self._tracker = ByteTrackTracker(
+                frame_rate=frame_rate,
+                track_activation_threshold=threshold,
+                minimum_consecutive_frames=1,
+            )
+            self._update = self._tracker.update
+
+        except ImportError:
+            import supervision as sv
+
+            if not hasattr(sv, "ByteTrack"):
+                raise ImportError(
+                    "Tracker missing. Run:  python -m pip install trackers"
+                )
+
+            self._tracker = sv.ByteTrack(frame_rate=max(1, round(frame_rate)))
+            self._update = self._tracker.update_with_detections
+
+    def update(self, detections):
+        return self._update(detections)
+
+
 def read_first_frame(video_path: str | Path) -> np.ndarray:
     """First frame of the video (BGR), for previews and zone drawing."""
 
@@ -367,7 +401,10 @@ def analyze_video(
     all_ids: set[int] = set()
     background = None
 
-    tracker = sv.ByteTrack(frame_rate=max(1, round(fps / frame_stride)))
+    tracker = _Tracker(
+        frame_rate=fps / frame_stride,
+        threshold=getattr(detector, "threshold", 0.4),
+    )
     box_annotator = sv.BoxAnnotator(thickness=2)
     label_annotator = sv.LabelAnnotator(text_scale=0.5)
 
@@ -387,7 +424,7 @@ def analyze_video(
                 background = frame.copy()
 
             detections = detector.detect(frame)
-            detections = tracker.update_with_detections(detections)
+            detections = tracker.update(detections)
 
             points = foot_points(detections.xyxy)
             accumulate_heat(heat, points)
@@ -396,11 +433,13 @@ def analyze_video(
             timeline.append((t, len(detections)))
 
             if detections.tracker_id is not None and len(detections):
-                all_ids.update(int(i) for i in detections.tracker_id)
-                zone_counter.update(detections.tracker_id, points, seconds_per_step)
+                ids = np.asarray(detections.tracker_id)
+                confirmed = ids != -1
+                all_ids.update(int(i) for i in ids[confirmed])
+                zone_counter.update(ids[confirmed], points[confirmed], seconds_per_step)
 
             labels = (
-                [f"#{int(i)}" for i in detections.tracker_id]
+                [f"#{int(i)}" if i != -1 else "" for i in detections.tracker_id]
                 if detections.tracker_id is not None else []
             )
 

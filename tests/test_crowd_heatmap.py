@@ -103,3 +103,44 @@ def test_summarize_timeline_finds_peak_and_average():
 
 def test_summarize_empty_timeline():
     assert summarize_timeline([])["peak_count"] == 0
+
+
+def test_full_video_analysis_with_fake_detector(tmp_path):
+    """Whole pipeline (video in -> heatmap, csv, video out) without the AI model."""
+    sv = pytest.importorskip("supervision")
+    import cv2
+    from crowd_heatmap import analyze_video
+
+    video = tmp_path / "store.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 20, (320, 240))
+    for _ in range(80):
+        writer.write(np.full((240, 320, 3), 120, np.uint8))
+    writer.release()
+
+    class FakeDetector:
+        threshold = 0.4
+
+        def __init__(self):
+            self.calls = 0
+
+        def detect(self, frame):
+            self.calls += 1
+            x = 10 + self.calls * 3          # person 1 walks right
+            return sv.Detections(
+                xyxy=np.array([[x, 50, x + 30, 130], [200, 100, 230, 200]], float),
+                confidence=np.array([0.9, 0.8]),
+                class_id=np.array([1, 1]),
+            )
+
+    result = analyze_video(
+        video, FakeDetector(), tmp_path / "out",
+        frame_stride=2, zones_text="Right: 50, 0, 100, 100",
+    )
+
+    assert result.frames_processed == 40
+    assert result.unique_people == 2
+    assert result.peak_count == 2
+    assert result.zone_rows[0]["zone"] == "Right"
+    assert result.zone_rows[0]["visitors"] == 1     # only the standing person
+    for name in ["heatmap.png", "annotated.mp4", "timeline.csv", "zones.csv"]:
+        assert (tmp_path / "out" / name).exists()
