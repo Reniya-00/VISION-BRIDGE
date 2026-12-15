@@ -6,8 +6,9 @@ Called from app.py:  render_crowd_heatmap_page(get_connection)
 
 from __future__ import annotations
 
+import json
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import cv2
@@ -20,9 +21,15 @@ from crowd_heatmap import (
     analyze_video,
     draw_zones,
     parse_zones,
+    period_seconds,
     read_first_frame,
+    visitors_per_period,
 )
 
+
+# Full-width option: new Streamlit uses width="stretch", older uses use_container_width.
+_major, _minor = (int(x) for x in st.__version__.split(".")[:2])
+WIDE = {"width": "stretch"} if (_major, _minor) >= (1, 46) else {"use_container_width": True}
 
 BASE_DIR = Path(__file__).resolve().parent
 REPORTS_DIR = BASE_DIR / "reports" / "crowd"
@@ -118,52 +125,127 @@ def load_detector(size: str, threshold: float) -> PersonDetector:
 # SHOW ONE REPORT
 # ============================================================
 
+HEATMAP_TYPES = {
+    "By people number": (
+        "heatmap.png",
+        "Where people were most often. Blue = few, red = many.",
+    ),
+    "By dwell time": (
+        "heatmap_dwell.png",
+        "Where people STOPPED (browsing, queuing). Blue = short stops, red = long stops.",
+    ),
+    "Busiest spots only": (
+        "heatmap_precise.png",
+        "Only the most crowded spots.",
+    ),
+}
+
+
+def _load_start(output_dir: Path) -> datetime | None:
+    """Clock time when the recording started, if the user gave one."""
+
+    meta_file = output_dir / "meta.json"
+    if not meta_file.exists():
+        return None
+
+    value = json.loads(meta_file.read_text()).get("recording_start")
+    return datetime.fromisoformat(value) if value else None
+
+
+def _time_axis(seconds: pd.Series, start: datetime | None):
+    """Seconds -> real clock times when the start is known."""
+
+    if start is None:
+        return seconds, "Time into video (seconds)"
+    return start + pd.to_timedelta(seconds, unit="s"), "Time"
+
+
+def _format_time(seconds: float, start: datetime | None) -> str:
+    if start is None:
+        return f"{seconds:.0f} s"
+    return (start + timedelta(seconds=float(seconds))).strftime("%H:%M")
+
+
 def show_report(output_dir: Path, summary: dict, key: str) -> None:
 
     output_dir = Path(output_dir)
+    start = _load_start(output_dir)
 
-    c1, c2, c3, c4 = st.columns(4)
+    visits_file = output_dir / "visitors.csv"
+    visits = pd.read_csv(visits_file) if visits_file.exists() else pd.DataFrame()
+
+    # ---------------- KEY NUMBERS ----------------
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Peak people", summary["peak_count"])
-    c2.metric("Peak at", f'{summary["peak_time_s"]:.0f} s')
+    c2.metric("Busiest moment", _format_time(summary["peak_time_s"], start))
     c3.metric("Average people", summary["avg_count"])
-    c4.metric("Different people seen", summary["unique_people"])
+    c4.metric("Visitors", summary["unique_people"])
+    if not visits.empty:
+        c5.metric("Avg visit time", f'{visits["visit_s"].mean():.0f} s')
 
     st.caption(
-        "\"Different people seen\" is an estimate: if someone is hidden and "
-        "reappears, they can be counted again."
+        "Visitors is an estimate: if someone is hidden and reappears, "
+        "they can be counted again."
     )
 
-    heatmap_file = output_dir / "heatmap.png"
-    if heatmap_file.exists():
+    # ---------------- HEATMAP ----------------
+    available = {
+        name: info for name, info in HEATMAP_TYPES.items()
+        if (output_dir / info[0]).exists()
+    }
+
+    if available:
         st.subheader("Heatmap")
 
-        precise_file = output_dir / "heatmap_precise.png"
-        if precise_file.exists():
-            style = st.radio(
-                "Style",
-                ["Smooth (CCTV style)", "Busiest spots only"],
-                horizontal=True,
-                key=f"{key}_style",
-            )
-            if style == "Busiest spots only":
-                heatmap_file = precise_file
+        choice = st.radio("Show", list(available), horizontal=True, key=f"{key}_map")
+        file_name, caption = available[choice]
+        heatmap_file = output_dir / file_name
 
-        st.image(str(heatmap_file), caption="Blue = quiet, red = crowded", use_container_width=True)
+        st.image(str(heatmap_file), caption=caption, **WIDE)
         st.download_button(
             "Download heatmap image",
             heatmap_file.read_bytes(),
-            file_name=heatmap_file.name,
+            file_name=file_name,
             mime="image/png",
             key=f"{key}_heatmap_png",
         )
 
+    # ---------------- PEOPLE OVER TIME ----------------
     timeline_file = output_dir / "timeline.csv"
     if timeline_file.exists():
         timeline = pd.read_csv(timeline_file)
-        st.subheader("People over time")
-        fig = px.line(timeline, x="time_s", y="people", labels={"time_s": "Time (seconds)", "people": "People"})
-        st.plotly_chart(fig, use_container_width=True)
+        x, x_label = _time_axis(timeline["time_s"], start)
+        st.subheader("People in view over time")
+        fig = px.line(x=x, y=timeline["people"], labels={"x": x_label, "y": "People"})
+        st.plotly_chart(fig, **WIDE, key=f"{key}_timeline")
 
+    # ---------------- VISITORS PER PERIOD ----------------
+    if not visits.empty:
+
+        duration = float(visits["last_seen_s"].max())
+        period = period_seconds(duration)
+        rows = pd.DataFrame(visitors_per_period(visits.to_dict("records"), period))
+        x, x_label = _time_axis(rows["period_start_s"], start)
+        period_label = {60: "minute", 600: "10 minutes", 3600: "hour"}[period]
+
+        st.subheader(f"Visitors per {period_label}")
+        by_number, by_dwell = st.tabs(["By people number", "By dwell time"])
+
+        with by_number:
+            fig = px.bar(x=x, y=rows["visitors"], labels={"x": x_label, "y": "New visitors"})
+            st.plotly_chart(fig, **WIDE, key=f"{key}_visitors")
+
+        with by_dwell:
+            fig = px.bar(
+                x=x, y=rows["avg_still_s"],
+                labels={"x": x_label, "y": "Avg seconds standing still"},
+            )
+            st.plotly_chart(fig, **WIDE, key=f"{key}_dwell")
+
+        if start is None:
+            st.caption("Tip: enter when the video was recorded to see real clock times.")
+
+    # ---------------- ZONES ----------------
     zones_file = output_dir / "zones.csv"
     if zones_file.exists():
         zones = pd.read_csv(zones_file)
@@ -176,26 +258,28 @@ def show_report(output_dir: Path, summary: dict, key: str) -> None:
                     "avg_dwell_s": "Avg time spent (s)",
                     "total_person_seconds": "Total person-seconds",
                 }),
-                use_container_width=True,
+                **WIDE,
                 hide_index=True,
             )
-            st.download_button(
-                "Download zones CSV",
-                zones_file.read_bytes(),
-                file_name="zones.csv",
-                mime="text/csv",
-                key=f"{key}_zones_csv",
-            )
 
-    video_file = output_dir / "annotated.mp4"
-    if video_file.exists():
-        st.download_button(
-            "Download annotated video",
-            video_file.read_bytes(),
-            file_name="annotated.mp4",
-            mime="video/mp4",
-            key=f"{key}_video",
-        )
+    # ---------------- DOWNLOADS ----------------
+    downloads = [
+        ("zones.csv", "Zones CSV", "text/csv"),
+        ("visitors.csv", "Visitors CSV", "text/csv"),
+        ("annotated.mp4", "Annotated video", "video/mp4"),
+    ]
+    columns = st.columns(len(downloads))
+
+    for column, (file_name, label, mime) in zip(columns, downloads):
+        path = output_dir / file_name
+        if path.exists():
+            column.download_button(
+                f"Download {label}",
+                path.read_bytes(),
+                file_name=file_name,
+                mime=mime,
+                key=f"{key}_{file_name}",
+            )
 
 
 # ============================================================
@@ -245,6 +329,13 @@ def _render_new_analysis(get_connection) -> None:
         height=110,
     )
 
+    recording_start = None
+    if st.checkbox("I know when this video was recorded (shows real clock times)"):
+        d_col, t_col = st.columns(2)
+        day = d_col.date_input("Recording date")
+        clock = t_col.time_input("Recording start time")
+        recording_start = datetime.combine(day, clock)
+
     if uploaded is None:
         st.info("Upload a video to start.")
         return
@@ -270,7 +361,7 @@ def _render_new_analysis(get_connection) -> None:
     st.image(
         cv2.cvtColor(draw_zones(first_frame, zones), cv2.COLOR_BGR2RGB),
         caption="First frame (zones shown in white)",
-        use_container_width=True,
+        **WIDE,
     )
 
     if st.button("Generate heatmap", type="primary"):
@@ -295,6 +386,12 @@ def _render_new_analysis(get_connection) -> None:
             return
 
         progress.empty()
+
+        (result.output_dir / "meta.json").write_text(json.dumps({
+            "recording_start": recording_start.isoformat() if recording_start else None,
+            "video_name": uploaded.name,
+        }))
+
         save_report(get_connection, uploaded.name, result)
         st.success(f"Done: {result.frames_processed} frames analysed.")
 

@@ -9,8 +9,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from crowd_heatmap import (  # noqa: E402
+    VisitTracker,
     Zone,
     ZoneCounter,
+    is_still,
+    period_seconds,
+    visitors_per_period,
     accumulate_footprints,
     foot_points,
     parse_zones,
@@ -164,5 +168,58 @@ def test_full_video_analysis_with_fake_detector(tmp_path):
     assert result.peak_count == 2
     assert result.zone_rows[0]["zone"] == "Right"
     assert result.zone_rows[0]["visitors"] == 1     # only the standing person
-    for name in ["heatmap.png", "heatmap_precise.png", "annotated.mp4", "timeline.csv", "zones.csv"]:
+    still = {row["still_s"] for row in result.visit_rows}
+    assert len(result.visit_rows) == 2
+    assert max(still) > 3.0      # standing person: almost the whole 4 s
+    assert min(still) == 0.0     # walking person: never still
+    for name in ["heatmap.png", "heatmap_precise.png", "heatmap_dwell.png", "visitors.csv", "annotated.mp4", "timeline.csv", "zones.csv"]:
         assert (tmp_path / "out" / name).exists()
+
+
+def test_is_still_compares_speed_to_box_width():
+    # box 40 px wide, 1 second: moving 4 px = 0.1 widths/s -> still
+    assert is_still([100, 100], [104, 100], 40, 1.0)
+    # moving 40 px in 1 s = 1 width/s -> walking
+    assert not is_still([100, 100], [140, 100], 40, 1.0)
+    assert not is_still([100, 100], [100, 100], 40, 0.0)
+
+
+def test_visit_tracker_records_visits_and_still_time_and_dwell_heat():
+    dwell = np.zeros((200, 200), dtype=np.float32)
+    visits = VisitTracker()
+    standing = [50, 50, 90, 150]                    # same box every step
+    for step in range(4):
+        walking = [10 + step * 40, 0, 50 + step * 40, 60]
+        visits.update(
+            np.array([1, 2, -1]),
+            np.array([standing, walking, [0, 0, 10, 10]], float),
+            t=step * 0.5, seconds_per_step=0.5, dwell_heat=dwell,
+        )
+    rows = {r["track_id"]: r for r in visits.rows(0.5)}
+    assert set(rows) == {1, 2}                      # unconfirmed (-1) ignored
+    assert rows[1]["first_seen_s"] == 0.0 and rows[1]["last_seen_s"] == 1.5
+    assert rows[1]["visit_s"] == 2.0
+    assert rows[1]["still_s"] == 1.5                # still after the first step
+    assert rows[2]["still_s"] == 0.0
+    assert dwell[150, 70] == 1.5                    # heat under the standing person
+    assert dwell[60, 30] == 0                       # none under the walker
+
+
+def test_period_seconds_picks_chart_period_from_video_length():
+    assert period_seconds(5 * 60) == 60
+    assert period_seconds(90 * 60) == 600
+    assert period_seconds(5 * 3600) == 3600
+
+
+def test_visitors_per_period_groups_by_first_seen_and_fills_gaps():
+    visits = [
+        {"first_seen_s": 10, "visit_s": 30, "still_s": 10},
+        {"first_seen_s": 50, "visit_s": 10, "still_s": 0},
+        {"first_seen_s": 130, "visit_s": 60, "still_s": 20},
+    ]
+    assert visitors_per_period(visits, 60) == [
+        {"period_start_s": 0, "visitors": 2, "avg_visit_s": 20.0, "avg_still_s": 5.0},
+        {"period_start_s": 60, "visitors": 0, "avg_visit_s": 0.0, "avg_still_s": 0.0},
+        {"period_start_s": 120, "visitors": 1, "avg_visit_s": 60.0, "avg_still_s": 20.0},
+    ]
+    assert visitors_per_period([], 60) == []

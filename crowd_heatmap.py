@@ -41,7 +41,7 @@ def foot_points(xyxy: np.ndarray) -> np.ndarray:
     return np.stack([x, y], axis=1).round().astype(int)
 
 
-def accumulate_footprints(heat: np.ndarray, xyxy: np.ndarray) -> None:
+def accumulate_footprints(heat: np.ndarray, xyxy: np.ndarray, weight: float = 1.0) -> None:
     """
     Add each person's floor "footprint" (an ellipse under their feet, as wide as
     their box) to the heat grid. Gives smoother, wider heat than single points,
@@ -65,7 +65,7 @@ def accumulate_footprints(heat: np.ndarray, xyxy: np.ndarray) -> None:
         patch = np.zeros((bottom - top, right - left), dtype=np.float32)
         cv2.ellipse(
             patch, (int(cx - left), int(cy - top)), (ax, ay),
-            0, 0, 360, 1.0, thickness=-1,
+            0, 0, 360, float(weight), thickness=-1,
         )
         heat[top:bottom, left:right] += patch
 
@@ -109,6 +109,117 @@ def render_heatmap(
     blended[mask] = background[mask]
 
     return blended
+
+
+# ============================================================
+# 1b. VISITS AND DWELL (where people stop)
+# ============================================================
+
+# A person counts as "standing still" when their feet move less than this
+# many box-widths per second (a slow browse is ~0.1, walking is ~1).
+STILL_SPEED = 0.3
+
+
+def is_still(previous: np.ndarray, current: np.ndarray, box_width: float, seconds: float) -> bool:
+    """True if the person moved slower than STILL_SPEED box-widths per second."""
+
+    if seconds <= 0:
+        return False
+
+    distance = float(np.hypot(*(np.asarray(current, float) - np.asarray(previous, float))))
+
+    return distance / max(box_width, 1.0) / seconds < STILL_SPEED
+
+
+class VisitTracker:
+    """
+    Per tracked person: when they were first/last seen and how long they stood still.
+    Also adds "standing still" time to a dwell-heat grid.
+    """
+
+    def __init__(self):
+        self.first_seen: dict[int, float] = {}
+        self.last_seen: dict[int, float] = {}
+        self.still_seconds: dict[int, float] = {}
+        self._last_point: dict[int, np.ndarray] = {}
+
+    def update(
+        self,
+        tracker_ids: np.ndarray,
+        xyxy: np.ndarray,
+        t: float,
+        seconds_per_step: float,
+        dwell_heat: np.ndarray,
+    ) -> None:
+
+        points = foot_points(xyxy)
+
+        for track_id, box, point in zip(np.asarray(tracker_ids), np.asarray(xyxy, float), points):
+
+            track_id = int(track_id)
+            if track_id == -1:
+                continue
+
+            self.first_seen.setdefault(track_id, t)
+            self.last_seen[track_id] = t
+            self.still_seconds.setdefault(track_id, 0.0)
+
+            previous = self._last_point.get(track_id)
+            if previous is not None and is_still(previous, point, box[2] - box[0], seconds_per_step):
+                self.still_seconds[track_id] += seconds_per_step
+                accumulate_footprints(dwell_heat, box[None, :], weight=seconds_per_step)
+
+            self._last_point[track_id] = point
+
+    def rows(self, seconds_per_step: float) -> list[dict]:
+
+        return [
+            {
+                "track_id": track_id,
+                "first_seen_s": round(self.first_seen[track_id], 2),
+                "last_seen_s": round(self.last_seen[track_id], 2),
+                "visit_s": round(self.last_seen[track_id] - self.first_seen[track_id] + seconds_per_step, 2),
+                "still_s": round(self.still_seconds[track_id], 2),
+            }
+            for track_id in sorted(self.first_seen)
+        ]
+
+
+def period_seconds(duration_s: float) -> int:
+    """Chart period: 1 min for short clips, 10 min up to 2 hours, else 1 hour."""
+
+    if duration_s <= 15 * 60:
+        return 60
+    if duration_s <= 2 * 3600:
+        return 600
+    return 3600
+
+
+def visitors_per_period(visits: list[dict], period_s: int) -> list[dict]:
+    """
+    New visitors (by the time they were first seen) and their average visit and
+    still time, per period. Periods with nobody are included as 0.
+    """
+
+    if not visits:
+        return []
+
+    last_period = int(max(v["first_seen_s"] for v in visits) // period_s)
+    rows = []
+
+    for index in range(last_period + 1):
+
+        group = [v for v in visits if int(v["first_seen_s"] // period_s) == index]
+        count = len(group)
+
+        rows.append({
+            "period_start_s": index * period_s,
+            "visitors": count,
+            "avg_visit_s": round(sum(v["visit_s"] for v in group) / count, 1) if count else 0.0,
+            "avg_still_s": round(sum(v["still_s"] for v in group) / count, 1) if count else 0.0,
+        })
+
+    return rows
 
 
 # ============================================================
@@ -332,6 +443,7 @@ class AnalysisResult:
     avg_count: float
     timeline: list[tuple[float, int]] = field(default_factory=list)
     zone_rows: list[dict] = field(default_factory=list)
+    visit_rows: list[dict] = field(default_factory=list)
 
     @property
     def heatmap_path(self) -> Path:
@@ -407,7 +519,8 @@ def analyze_video(
 ) -> AnalysisResult:
     """
     Process every `frame_stride`-th frame of the video and write:
-    heatmap.png, annotated.mp4, timeline.csv, zones.csv into output_dir.
+    heatmap.png, heatmap_precise.png, heatmap_dwell.png, annotated.mp4,
+    timeline.csv, zones.csv, visitors.csv into output_dir.
     """
 
     import supervision as sv
@@ -426,6 +539,8 @@ def analyze_video(
     zone_counter = ZoneCounter(zones)
 
     heat = np.zeros((info.height, info.width), dtype=np.float32)
+    dwell_heat = np.zeros((info.height, info.width), dtype=np.float32)
+    visits = VisitTracker()
     timeline: list[tuple[float, int]] = []
     all_ids: set[int] = set()
     background = None
@@ -466,6 +581,7 @@ def analyze_video(
                 confirmed = ids != -1
                 all_ids.update(int(i) for i in ids[confirmed])
                 zone_counter.update(ids[confirmed], points[confirmed], seconds_per_step)
+                visits.update(ids, detections.xyxy, t, seconds_per_step, dwell_heat)
 
             labels = (
                 [f"#{int(i)}" if i != -1 else "" for i in detections.tracker_id]
@@ -484,10 +600,25 @@ def analyze_video(
     if background is None:
         raise ValueError("The video has no frames.")
 
-    # heatmap.png = smooth CCTV style, heatmap_precise.png = busiest spots only
-    for style, name in [("smooth", "heatmap.png"), ("precise", "heatmap_precise.png")]:
-        image = draw_zones(render_heatmap(heat, background, style), zones)
+    # heatmap.png         = by people number, smooth CCTV style
+    # heatmap_precise.png = by people number, busiest spots only
+    # heatmap_dwell.png   = by dwell time (where people stood still)
+    for grid, style, name in [
+        (heat, "smooth", "heatmap.png"),
+        (heat, "precise", "heatmap_precise.png"),
+        (dwell_heat, "smooth", "heatmap_dwell.png"),
+    ]:
+        image = draw_zones(render_heatmap(grid, background, style), zones)
         cv2.imwrite(str(output_dir / name), image)
+
+    visit_rows = visits.rows(seconds_per_step)
+
+    with open(output_dir / "visitors.csv", "w", newline="") as f:
+        writer = csv.DictWriter(
+            f, fieldnames=["track_id", "first_seen_s", "last_seen_s", "visit_s", "still_s"]
+        )
+        writer.writeheader()
+        writer.writerows(visit_rows)
 
     with open(output_dir / "timeline.csv", "w", newline="") as f:
         writer = csv.writer(f)
@@ -512,5 +643,6 @@ def analyze_video(
         unique_people=len(all_ids),
         timeline=timeline,
         zone_rows=zone_rows,
+        visit_rows=visit_rows,
         **summary,
     )
