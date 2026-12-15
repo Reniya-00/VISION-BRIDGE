@@ -41,42 +41,71 @@ def foot_points(xyxy: np.ndarray) -> np.ndarray:
     return np.stack([x, y], axis=1).round().astype(int)
 
 
-def accumulate_heat(heat: np.ndarray, points: np.ndarray) -> None:
-    """Add 1 to the heat grid at every point. Points outside the frame are clipped to the edge."""
-
-    if len(points) == 0:
-        return
+def accumulate_footprints(heat: np.ndarray, xyxy: np.ndarray) -> None:
+    """
+    Add each person's floor "footprint" (an ellipse under their feet, as wide as
+    their box) to the heat grid. Gives smoother, wider heat than single points,
+    and people near the camera (bigger boxes) cover more floor, like in reality.
+    """
 
     height, width = heat.shape
-    xs = np.clip(points[:, 0], 0, width - 1)
-    ys = np.clip(points[:, 1], 0, height - 1)
 
-    np.add.at(heat, (ys, xs), 1.0)
+    for x1, y1, x2, y2 in np.asarray(xyxy, dtype=float):
+
+        box_width = max(2.0, x2 - x1)
+        cx, cy = (x1 + x2) / 2.0, y2
+        ax, ay = int(box_width * 0.6) + 1, int(box_width * 0.25) + 1
+
+        left, right = int(max(0, cx - ax)), int(min(width, cx + ax + 1))
+        top, bottom = int(max(0, cy - ay)), int(min(height, cy + ay + 1))
+
+        if left >= right or top >= bottom:
+            continue
+
+        patch = np.zeros((bottom - top, right - left), dtype=np.float32)
+        cv2.ellipse(
+            patch, (int(cx - left), int(cy - top)), (ax, ay),
+            0, 0, 360, 1.0, thickness=-1,
+        )
+        heat[top:bottom, left:right] += patch
+
+
+HEAT_STYLES = {
+    # blur (fraction of frame size), gamma (<1 lifts quiet areas), hide below (0-255), opacity
+    "smooth": {"blur": 0.10, "gamma": 0.5, "hide_below": 3, "alpha": 0.6},
+    "precise": {"blur": 0.06, "gamma": 1.0, "hide_below": 10, "alpha": 0.55},
+}
 
 
 def render_heatmap(
     heat: np.ndarray,
     background: np.ndarray,
-    alpha: float = 0.55,
+    style: str = "smooth",
 ) -> np.ndarray:
-    """Blur the heat grid, colour it (blue -> red) and blend it over the background frame (BGR)."""
+    """
+    Blur the heat grid, colour it (blue -> red) and blend it over the background frame (BGR).
+    style "smooth" = CCTV-style wide colouring of every walked area,
+    style "precise" = only the busiest spots.
+    """
 
+    settings = HEAT_STYLES[style]
     height, width = heat.shape
 
-    # Blur size scales with the frame so a "person" spreads to a visible blob.
-    kernel = int(max(width, height) * 0.06) | 1
+    kernel = int(max(width, height) * settings["blur"]) | 1
     blurred = cv2.GaussianBlur(heat.astype(np.float32), (kernel, kernel), 0)
 
     if blurred.max() <= 0:
         return background.copy()
 
-    normalised = (blurred / blurred.max() * 255).astype(np.uint8)
+    scaled = (blurred / blurred.max()) ** settings["gamma"]
+    normalised = (scaled * 255).astype(np.uint8)
     coloured = cv2.applyColorMap(normalised, cv2.COLORMAP_JET)
 
+    alpha = settings["alpha"]
     blended = cv2.addWeighted(background, 1 - alpha, coloured, alpha, 0)
 
-    # Keep the plain store image where there was (almost) no one.
-    mask = normalised < 10
+    # Keep the plain store image where nobody went.
+    mask = normalised < settings["hide_below"]
     blended[mask] = background[mask]
 
     return blended
@@ -427,7 +456,7 @@ def analyze_video(
             detections = tracker.update(detections)
 
             points = foot_points(detections.xyxy)
-            accumulate_heat(heat, points)
+            accumulate_footprints(heat, detections.xyxy)
 
             t = step * seconds_per_step
             timeline.append((t, len(detections)))
@@ -455,8 +484,10 @@ def analyze_video(
     if background is None:
         raise ValueError("The video has no frames.")
 
-    heatmap_image = draw_zones(render_heatmap(heat, background), zones)
-    cv2.imwrite(str(output_dir / "heatmap.png"), heatmap_image)
+    # heatmap.png = smooth CCTV style, heatmap_precise.png = busiest spots only
+    for style, name in [("smooth", "heatmap.png"), ("precise", "heatmap_precise.png")]:
+        image = draw_zones(render_heatmap(heat, background, style), zones)
+        cv2.imwrite(str(output_dir / name), image)
 
     with open(output_dir / "timeline.csv", "w", newline="") as f:
         writer = csv.writer(f)

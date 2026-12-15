@@ -6,7 +6,7 @@
 | `crowd_heatmap.py` | The AI part: finds people (RF-DETR), tracks them, builds the heatmap, timeline and zone stats |
 | `crowd_page.py` | The "Crowd Heatmap" page of the dashboard |
 | `app.py` | 12 lines added: the new menu item and page |
-| `tests/test_crowd_heatmap.py` | 18 tests for the heatmap maths (no AI model needed) |
+| `tests/test_crowd_heatmap.py` | 20 tests for the heatmap maths (no AI model needed) |
 | `requirements-heatmap.txt` | Extra packages |
 | `.gitignore` | Keeps generated reports out of GitHub |
 
@@ -34,7 +34,7 @@ pip install -r requirements-heatmap.txt
 ```powershell
 python -m pytest tests -v
 ```
-Expected: `18 passed`.
+Expected: `20 passed`.
 
 ## 5. Start the dashboard
 ```powershell

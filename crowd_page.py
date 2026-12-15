@@ -136,7 +136,26 @@ def show_report(output_dir: Path, summary: dict, key: str) -> None:
     heatmap_file = output_dir / "heatmap.png"
     if heatmap_file.exists():
         st.subheader("Heatmap")
+
+        precise_file = output_dir / "heatmap_precise.png"
+        if precise_file.exists():
+            style = st.radio(
+                "Style",
+                ["Smooth (CCTV style)", "Busiest spots only"],
+                horizontal=True,
+                key=f"{key}_style",
+            )
+            if style == "Busiest spots only":
+                heatmap_file = precise_file
+
         st.image(str(heatmap_file), caption="Blue = quiet, red = crowded", use_container_width=True)
+        st.download_button(
+            "Download heatmap image",
+            heatmap_file.read_bytes(),
+            file_name=heatmap_file.name,
+            mime="image/png",
+            key=f"{key}_heatmap_png",
+        )
 
     timeline_file = output_dir / "timeline.csv"
     if timeline_file.exists():

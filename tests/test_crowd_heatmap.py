@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from crowd_heatmap import (  # noqa: E402
     Zone,
     ZoneCounter,
-    accumulate_heat,
+    accumulate_footprints,
     foot_points,
     parse_zones,
     render_heatmap,
@@ -28,23 +28,45 @@ def test_foot_points_with_no_people():
     assert foot_points(np.zeros((0, 4))).shape == (0, 2)
 
 
-def test_accumulate_heat_adds_one_per_person_and_clips_outside_points():
-    heat = np.zeros((10, 10), dtype=np.float32)
-    accumulate_heat(heat, np.array([[2, 3], [2, 3], [50, 50], [-5, 0]]))
-    assert heat[3, 2] == 2        # same spot twice
-    assert heat[9, 9] == 1        # outside -> clipped to bottom-right corner
-    assert heat[0, 0] == 1        # negative -> clipped to left edge
-    assert heat.sum() == 4
+def test_footprints_add_heat_under_each_person_and_ignore_off_frame_boxes():
+    heat = np.zeros((100, 100), dtype=np.float32)
+    accumulate_footprints(heat, np.array([
+        [40, 20, 60, 80],       # person standing at (50, 80)
+        [40, 20, 60, 80],       # same spot again -> twice the heat
+        [500, 500, 520, 560],   # completely outside the frame
+    ]))
+    assert heat[80, 50] == 2
+    assert heat[80, 60] == 2         # footprint is wider than one pixel
+    assert heat[20, 50] == 0         # no heat at the head
+    assert heat.max() == 2
+
+
+def test_footprints_near_edge_are_clipped_not_crashing():
+    heat = np.zeros((50, 50), dtype=np.float32)
+    accumulate_footprints(heat, np.array([[-10, 0, 10, 49]]))
+    assert heat[49, 0] == 1
 
 
 def test_render_heatmap_keeps_background_where_nobody_stood():
     heat = np.zeros((100, 100), dtype=np.float32)
     heat[50, 50] = 10
     background = np.full((100, 100, 3), 200, dtype=np.uint8)
-    out = render_heatmap(heat, background)
-    assert out.shape == background.shape
-    assert (out[0, 0] == background[0, 0]).all()          # far corner unchanged
-    assert not (out[50, 50] == background[50, 50]).all()  # hot spot coloured
+    for style in ["smooth", "precise"]:
+        out = render_heatmap(heat, background, style)
+        assert out.shape == background.shape
+        assert (out[0, 0] == background[0, 0]).all()          # far corner unchanged
+        assert not (out[50, 50] == background[50, 50]).all()  # hot spot coloured
+
+
+def test_smooth_style_colours_quiet_areas_that_precise_hides():
+    heat = np.zeros((200, 200), dtype=np.float32)
+    heat[100, 100] = 100      # very busy spot
+    heat[100, 140] = 3        # rarely visited spot
+    background = np.full((200, 200, 3), 200, dtype=np.uint8)
+    smooth = render_heatmap(heat, background, "smooth")
+    precise = render_heatmap(heat, background, "precise")
+    assert not (smooth[100, 140] == background[100, 140]).all()
+    assert (precise[100, 140] == background[100, 140]).all()
 
 
 def test_render_heatmap_with_empty_heat_returns_background():
@@ -142,5 +164,5 @@ def test_full_video_analysis_with_fake_detector(tmp_path):
     assert result.peak_count == 2
     assert result.zone_rows[0]["zone"] == "Right"
     assert result.zone_rows[0]["visitors"] == 1     # only the standing person
-    for name in ["heatmap.png", "annotated.mp4", "timeline.csv", "zones.csv"]:
+    for name in ["heatmap.png", "heatmap_precise.png", "annotated.mp4", "timeline.csv", "zones.csv"]:
         assert (tmp_path / "out" / name).exists()
