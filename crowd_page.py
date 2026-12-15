@@ -216,8 +216,8 @@ def _render_new_analysis(get_connection) -> None:
         help="Lower finds more people but may add false boxes.",
     )
     size = col3.selectbox(
-        "Model size", ["nano", "small", "medium", "base"], index=3,
-        help="Bigger = more accurate, slower. Use nano/small without a GPU.",
+        "Model size", ["nano", "small", "medium", "large"], index=1,
+        help="Bigger = more accurate, slower. 4 GB GPU (e.g. GTX 1650): nano or small.",
     )
 
     zones_text = st.text_area(

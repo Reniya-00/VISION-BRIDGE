@@ -246,20 +246,28 @@ def summarize_timeline(timeline: list[tuple[float, int]]) -> dict:
 class PersonDetector:
     """
     Wraps a pretrained RF-DETR model and returns only people.
-    size: "nano", "small", "medium" or "base" (bigger = more accurate, slower).
+    size: "nano", "small", "medium" or "large" (bigger = more accurate, slower).
     The model weights download automatically the first time.
     """
 
-    def __init__(self, size: str = "base", threshold: float = 0.4):
+    def __init__(self, size: str = "small", threshold: float = 0.4):
 
         import rfdetr
-        from rfdetr.util.coco_classes import COCO_CLASSES
+
+        # The class list moved between RF-DETR versions; try new place first.
+        try:
+            from rfdetr.assets.coco_classes import COCO_CLASSES      # v1.9+
+        except ImportError:
+            try:
+                from rfdetr.util.coco_classes import COCO_CLASSES    # older versions
+            except ImportError:
+                COCO_CLASSES = {1: "person"}
 
         model_classes = {
             "nano": "RFDETRNano",
             "small": "RFDETRSmall",
             "medium": "RFDETRMedium",
-            "base": "RFDETRBase",
+            "large": "RFDETRLarge",
         }
 
         if size not in model_classes:
