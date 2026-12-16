@@ -73,6 +73,8 @@ def accumulate_footprints(heat: np.ndarray, xyxy: np.ndarray, weight: float = 1.
 
 HEAT_STYLES = {
     # blur (fraction of frame size), gamma (<1 lifts quiet areas), hide below (0-255), opacity
+    # "full" colours the WHOLE picture (empty floor = dark blue), like CCTV heatmaps
+    "full": {"blur": 0.12, "gamma": 0.5, "hide_below": 0, "alpha": 0.55},
     "smooth": {"blur": 0.10, "gamma": 0.5, "hide_below": 3, "alpha": 0.6},
     "precise": {"blur": 0.06, "gamma": 1.0, "hide_below": 10, "alpha": 0.55},
 }
@@ -81,11 +83,12 @@ HEAT_STYLES = {
 def render_heatmap(
     heat: np.ndarray,
     background: np.ndarray,
-    style: str = "smooth",
+    style: str = "full",
 ) -> np.ndarray:
     """
     Blur the heat grid, colour it (blue -> red) and blend it over the background frame (BGR).
-    style "smooth" = CCTV-style wide colouring of every walked area,
+    style "full" = whole picture coloured, empty floor dark blue (CCTV style),
+    style "smooth" = only walked areas coloured,
     style "precise" = only the busiest spots.
     """
 
@@ -801,13 +804,13 @@ def analyze_video(
     background = clean_background(background_frames)
     del background_frames
 
-    # heatmap.png         = by people number, smooth CCTV style
+    # heatmap.png         = by people number, whole picture coloured (CCTV style)
     # heatmap_precise.png = by people number, busiest spots only
     # heatmap_dwell.png   = by dwell time (where people stood still)
     for grid, style, name in [
-        (heat, "smooth", "heatmap.png"),
+        (heat, "full", "heatmap.png"),
         (heat, "precise", "heatmap_precise.png"),
-        (dwell_heat, "smooth", "heatmap_dwell.png"),
+        (dwell_heat, "full", "heatmap_dwell.png"),
     ]:
         image = draw_zones(render_heatmap(grid, background, style), zones)
         cv2.imwrite(str(output_dir / name), image)

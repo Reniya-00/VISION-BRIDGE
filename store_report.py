@@ -64,7 +64,7 @@ class CameraSummary:
 
         height, width = self.background.shape[:2]
         big = cv2.resize(grid, (width, height), interpolation=cv2.INTER_LINEAR)
-        return render_heatmap(big, self.background, "smooth")
+        return render_heatmap(big, self.background, "full")
 
 
 @dataclass

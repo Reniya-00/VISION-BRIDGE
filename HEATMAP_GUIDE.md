@@ -8,7 +8,7 @@
 | `store_report.py` | Combines cameras + a time range into one report, makes the PDF |
 | `store_pages.py` | Store Dashboard, Cameras & Uploads, Heatmap Report pages |
 | `app.py` | Grouped sidebar (Employee Attendance / Store Analytics / Settings) + the store pages |
-| `tests/` | 40 tests (no AI model needed) |
+| `tests/` | 41 tests (no AI model needed) |
 | `requirements-heatmap.txt` | Extra packages |
 | `.gitignore` | Keeps generated reports out of GitHub |
 
@@ -36,7 +36,7 @@ pip install -r requirements-heatmap.txt
 ```powershell
 python -m pytest tests -v
 ```
-Expected: `40 passed`.
+Expected: `41 passed`.
 
 ## 5. Start the dashboard
 ```powershell

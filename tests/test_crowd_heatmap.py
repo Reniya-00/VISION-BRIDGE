@@ -73,6 +73,15 @@ def test_smooth_style_colours_quiet_areas_that_precise_hides():
     assert (precise[100, 140] == background[100, 140]).all()
 
 
+def test_full_style_colours_the_whole_picture():
+    heat = np.zeros((100, 100), dtype=np.float32)
+    heat[50, 50] = 10
+    background = np.full((100, 100, 3), 200, dtype=np.uint8)
+    out = render_heatmap(heat, background, "full")
+    assert not (out[0, 0] == background[0, 0]).all()      # empty corner tinted blue
+    assert out[0, 0, 0] > out[0, 0, 2]                    # blue, not red
+
+
 def test_render_heatmap_with_empty_heat_returns_background():
     background = np.full((20, 20, 3), 7, dtype=np.uint8)
     out = render_heatmap(np.zeros((20, 20), dtype=np.float32), background)
