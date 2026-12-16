@@ -3,7 +3,7 @@ VisionBridge colour themes.
 
 To change the website colours, set ACTIVE_THEME to one of the names in THEMES,
 and put the same theme's "accent" colour as primaryColor in .streamlit/config.toml
-(that colours buttons, sliders, radio buttons and tags).
+(that colours sliders, radio buttons, checkboxes and tags).
 """
 
 THEMES = {
@@ -19,6 +19,7 @@ THEMES = {
         "hero_to": "#0E9F6E",
         "hero_text": "#D7F5E9",
         "muted": "#5F7A72",
+        "chart": ["#0E9F6E", "#F59E0B", "#6366F1", "#EC4899", "#14B8A6"],
     },
     "Charcoal & Orange": {
         "sidebar": "#1F2328",
@@ -32,6 +33,7 @@ THEMES = {
         "hero_to": "#EA6A12",
         "hero_text": "#FCE3D2",
         "muted": "#6B6F76",
+        "chart": ["#EA6A12", "#374151", "#F59E0B", "#10B981", "#8B5CF6"],
     },
     "Royal Purple": {
         "sidebar": "#2E1A47",
@@ -45,6 +47,7 @@ THEMES = {
         "hero_to": "#7C3AED",
         "hero_text": "#E9DDFD",
         "muted": "#6F6380",
+        "chart": ["#7C3AED", "#F59E0B", "#EC4899", "#10B981", "#A78BFA"],
     },
     "Teal & Coral": {
         "sidebar": "#134E4A",
@@ -58,6 +61,7 @@ THEMES = {
         "hero_to": "#2A9D8F",
         "hero_text": "#D5F1EE",
         "muted": "#5E7775",
+        "chart": ["#2A9D8F", "#E85D4F", "#F4A261", "#264653", "#E9C46A"],
     },
     "Wine Red": {
         "sidebar": "#4A1426",
@@ -71,6 +75,7 @@ THEMES = {
         "hero_to": "#B8325A",
         "hero_text": "#F8DCE5",
         "muted": "#7A6268",
+        "chart": ["#B8325A", "#F59E0B", "#6B7280", "#10B981", "#E879A6"],
     },
     "Navy (original)": {
         "sidebar": "#10213D",
@@ -84,14 +89,23 @@ THEMES = {
         "hero_to": "#1D5599",
         "hero_text": "#D9E8FA",
         "muted": "#60718A",
+        "chart": ["#1753A3", "#F59E0B", "#13A878", "#E6A23C", "#5B8DEF"],
     },
 }
 
-ACTIVE_THEME = "Navy (original)"
+ACTIVE_THEME = "Royal Purple"
 
 
 def colors(name: str | None = None) -> dict:
     return THEMES[name or ACTIVE_THEME]
+
+
+def apply_chart_colors(name: str | None = None) -> None:
+    """Make every Plotly chart use the theme's colours."""
+
+    import plotly.express as px
+
+    px.defaults.color_discrete_sequence = colors(name)["chart"]
 
 
 def css(name: str | None = None) -> str:

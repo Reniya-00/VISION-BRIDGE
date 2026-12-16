@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 
 from crowd_heatmap import render_heatmap
+from theme import colors as theme_colors
 
 
 @dataclass
@@ -229,7 +230,8 @@ def make_pdf(report: StoreReport, store_name: str = "Store", kind: str = "people
 
         # ---------- page 1: summary ----------
         fig = plt.figure(figsize=(8.27, 11.69))          # A4
-        fig.text(0.08, 0.95, f"{store_name} - Crowd Heatmap Report", fontsize=18, weight="bold")
+        fig.text(0.08, 0.95, f"{store_name} - Crowd Heatmap Report", fontsize=18, weight="bold",
+                 color=theme_colors()["heading"])
         fig.text(0.08, 0.92, period, fontsize=11, color="#555555")
 
         busiest = report.busiest_hour()
@@ -246,7 +248,11 @@ def make_pdf(report: StoreReport, store_name: str = "Store", kind: str = "people
         if not per_hour.empty:
             pivot = per_hour.pivot_table(index="hour", columns="camera", values="visitors", fill_value=0)
             pivot.index = [h.strftime("%H:%M") for h in pivot.index]
-            pivot.plot(kind="bar", stacked=True, ax=ax, rot=0)
+            palette = theme_colors()["chart"]
+            pivot.plot(
+                kind="bar", stacked=True, ax=ax, rot=0,
+                color=[palette[i % len(palette)] for i in range(len(pivot.columns))],
+            )
             ax.legend(fontsize=8)
         ax.set_title("Visitors per hour")
         ax.set_ylabel("Visitors")

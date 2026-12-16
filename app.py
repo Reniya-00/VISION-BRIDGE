@@ -49,9 +49,10 @@ st.set_page_config(
 # 2. CORPORATE DESIGN
 # ============================================================
 
-from theme import colors as theme_colors, css as theme_css
+from theme import apply_chart_colors, colors as theme_colors, css as theme_css
 
 THEME = theme_colors()
+apply_chart_colors()
 
 # Colours live in theme.py - change ACTIVE_THEME there.
 st.markdown(theme_css(), unsafe_allow_html=True)
