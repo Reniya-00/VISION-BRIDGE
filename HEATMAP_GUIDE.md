@@ -7,8 +7,10 @@
 | `crowd_page.py` | Cameras/recordings database, upload form, single-recording view |
 | `store_report.py` | Combines cameras + a time range into one report, makes the PDF |
 | `store_pages.py` | Store Dashboard, Cameras & Uploads, Heatmap Report pages |
+| `accuracy_check.py` | Measures detector accuracy (count accuracy, precision/recall/F1); also a command-line tool |
+| `accuracy_page.py` | Accuracy Check page |
 | `app.py` | Grouped sidebar (Employee Attendance / Store Analytics / Settings) + the store pages |
-| `tests/` | 41 tests (no AI model needed) |
+| `tests/` | 54 tests (no AI model needed) |
 | `requirements-heatmap.txt` | Extra packages |
 | `.gitignore` | Keeps generated reports out of GitHub |
 
@@ -36,7 +38,7 @@ pip install -r requirements-heatmap.txt
 ```powershell
 python -m pytest tests -v
 ```
-Expected: `41 passed`.
+Expected: `54 passed`.
 
 ## 5. Start the dashboard
 ```powershell
@@ -70,6 +72,20 @@ Speed tips:
 - Tick **Small people mode** before analysing (about 4-6x slower)
 - Confidence: **0.3**
 - Model size: **small** or **medium**
+
+## Check accuracy
+
+In the dashboard: **Store Analytics > Accuracy Check**
+- Quick check: upload a store video, type the real number of people in each sample frame, click Calculate accuracy
+- Labelled dataset: upload a YOLO zip (e.g. Roboflow export) for precision / recall / F1
+
+Or in PowerShell:
+
+```powershell
+python accuracy_check.py extract store.mp4 --frames 30 --out accuracy_test
+# open accuracy_test\counts.csv in Excel, fill true_count, save
+python accuracy_check.py score accuracy_test --model small --conf 0.3
+```
 
 ## 6. Upload to GitHub
 ```powershell

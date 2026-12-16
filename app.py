@@ -912,6 +912,7 @@ NAVIGATION = {
         ("Store Dashboard", ":material/storefront:"),
         ("Cameras & Uploads", ":material/photo_camera:"),
         ("Heatmap Report", ":material/local_fire_department:"),
+        ("Accuracy Check", ":material/fact_check:"),
     ],
     "Settings": [
         ("System Health", ":material/monitor_heart:"),
@@ -1691,6 +1692,13 @@ elif page == "Heatmap Report":
     from store_pages import render_heatmap_report
 
     render_heatmap_report(get_connection)
+
+
+elif page == "Accuracy Check":
+
+    from accuracy_page import render_accuracy_page
+
+    render_accuracy_page()
 
 
 # ============================================================
