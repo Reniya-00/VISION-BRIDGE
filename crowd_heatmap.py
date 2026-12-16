@@ -591,6 +591,30 @@ class _Tracker:
         return self._update(detections)
 
 
+def background_sample_plan(total_steps: int, frame_bytes: int, memory_budget: int = 200_000_000) -> int:
+    """
+    Every how many analysed frames to keep one for the clean background.
+    Keeps 5-25 frames spread over the whole video, within ~200 MB of memory.
+    """
+
+    wanted = int(min(25, max(5, memory_budget // max(1, frame_bytes))))
+    return max(1, total_steps // wanted)
+
+
+def clean_background(frames: list[np.ndarray]) -> np.ndarray:
+    """
+    Store picture without people: for every pixel take the median over frames
+    spread across the video. People move, so the empty floor/shelves win.
+    """
+
+    if not frames:
+        raise ValueError("No frames to build a background from.")
+    if len(frames) < 3:
+        return frames[0].copy()
+
+    return np.median(np.stack(frames), axis=0).astype(np.uint8)
+
+
 def stride_for_rate(video_fps: float, frames_per_second: float) -> int:
     """How many frames to skip so we analyse about `frames_per_second` frames per second of video."""
 
@@ -650,6 +674,8 @@ def analyze_video(
     timeline: list[tuple[float, int]] = []
     all_ids: set[int] = set()
     background = None
+    background_frames: list[np.ndarray] = []
+    keep_every = background_sample_plan(total_steps, info.width * info.height * 3)
 
     tracker = _Tracker(
         frame_rate=fps / frame_stride,
@@ -677,6 +703,8 @@ def analyze_video(
 
             if background is None:
                 background = frame.copy()
+            if step % keep_every == 0:
+                background_frames.append(frame.copy())
 
             detections = detector.detect(frame)
             detections = tracker.update(detections)
@@ -713,6 +741,9 @@ def analyze_video(
 
     if background is None:
         raise ValueError("The video has no frames.")
+
+    background = clean_background(background_frames)
+    del background_frames
 
     # heatmap.png         = by people number, smooth CCTV style
     # heatmap_precise.png = by people number, busiest spots only

@@ -316,3 +316,31 @@ def test_detector_reports_cpu_when_no_gpu(monkeypatch):
     from crowd_heatmap import PersonDetector
     _fake_rfdetr(monkeypatch, inference_works=True, cuda=False)
     assert PersonDetector("nano").mode.startswith("CPU")
+
+
+def test_clean_background_removes_moving_people():
+    from crowd_heatmap import clean_background
+    store = np.full((60, 100, 3), 200, np.uint8)
+    frames = []
+    for i in range(9):
+        frame = store.copy()
+        frame[20:50, i * 10:i * 10 + 10] = 0        # a "person" walking across
+        frames.append(frame)
+    assert (clean_background(frames) == store).all()
+
+
+def test_clean_background_with_one_or_two_frames_uses_first():
+    from crowd_heatmap import clean_background
+    a = np.zeros((4, 4, 3), np.uint8)
+    b = np.full((4, 4, 3), 9, np.uint8)
+    assert (clean_background([a, b]) == a).all()
+    with pytest.raises(ValueError):
+        clean_background([])
+
+
+def test_background_sample_plan_spreads_frames_and_respects_memory():
+    from crowd_heatmap import background_sample_plan
+    hd = 1920 * 1080 * 3
+    assert background_sample_plan(7200, hd) == 7200 // 25      # 1 h at 2 fps -> 25 frames
+    assert background_sample_plan(7200, 3840 * 2160 * 3) == 7200 // 8   # 4K -> fewer frames
+    assert background_sample_plan(3, hd) == 1                  # short clip: every frame
