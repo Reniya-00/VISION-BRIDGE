@@ -15,6 +15,7 @@ This file has no Streamlit code, so it can be tested and reused on its own.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -390,9 +391,10 @@ class PersonDetector:
     The model weights download automatically the first time.
     """
 
-    def __init__(self, size: str = "small", threshold: float = 0.4):
+    def __init__(self, size: str = "nano", threshold: float = 0.4, fast: bool = True):
 
         import rfdetr
+        import torch
 
         # The class list moved between RF-DETR versions; try new place first.
         try:
@@ -415,15 +417,54 @@ class PersonDetector:
 
         self.model = getattr(rfdetr, model_classes[size])()
         self.threshold = threshold
+        self._predict = self.model.predict
+
+        on_gpu = torch.cuda.is_available()
+        self.mode = "GPU" if on_gpu else "CPU (slow - see HEATMAP_GUIDE.md to enable the GPU)"
+
+        if fast and on_gpu:
+            self._try_fast_mode(torch)
 
         person_ids = [cid for cid, name in COCO_CLASSES.items() if name == "person"]
         self.person_class_id = person_ids[0] if person_ids else 1
+
+    def _try_fast_mode(self, torch) -> None:
+        """
+        Half precision + compiled model on NVIDIA GPUs (2-4x faster).
+        Falls back to normal mode if this RF-DETR / PyTorch / GPU can't do it.
+        """
+
+        test_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+        # RF-DETR 1.10+: optimised snapshot
+        if hasattr(self.model, "inference"):
+            for options, label in [
+                ({"compile": True, "dtype": torch.float16}, "GPU, fast (compiled, half precision)"),
+                ({"compile": False, "dtype": torch.float16}, "GPU, fast (half precision)"),
+            ]:
+                try:
+                    predictor = self.model.inference(**options)
+                    predictor.predict(test_frame, threshold=self.threshold)   # warm-up / check
+                    self._predict = predictor.predict
+                    self.mode = label
+                    return
+                except Exception:
+                    continue
+
+        # Older RF-DETR versions
+        if hasattr(self.model, "optimize_for_inference"):
+            try:
+                self.model.optimize_for_inference(dtype=torch.float16)
+                self.model.predict(test_frame, threshold=self.threshold)
+                self.mode = "GPU, fast (optimised)"
+            except Exception:
+                pass
 
     def detect(self, frame_bgr: np.ndarray):
         """Returns supervision.Detections containing only people."""
 
         frame_rgb = frame_bgr[:, :, ::-1].copy()
-        detections = self.model.predict(frame_rgb, threshold=self.threshold)
+        detections = self._predict(frame_rgb, threshold=self.threshold)
 
         return detections[detections.class_id == self.person_class_id]
 
@@ -496,6 +537,15 @@ class _Tracker:
         return self._update(detections)
 
 
+def stride_for_rate(video_fps: float, frames_per_second: float) -> int:
+    """How many frames to skip so we analyse about `frames_per_second` frames per second of video."""
+
+    if frames_per_second <= 0:
+        raise ValueError("frames_per_second must be above 0")
+
+    return max(1, round((video_fps or 25) / frames_per_second))
+
+
 def read_first_frame(video_path: str | Path) -> np.ndarray:
     """First frame of the video (BGR), for previews and zone drawing."""
 
@@ -516,6 +566,7 @@ def analyze_video(
     frame_stride: int = 5,
     zones_text: str = "",
     progress_cb: Optional[Callable[[float], None]] = None,
+    save_video: bool = True,
 ) -> AnalysisResult:
     """
     Process every `frame_stride`-th frame of the video and write:
@@ -560,7 +611,12 @@ def analyze_video(
 
     frames = sv.get_video_frames_generator(str(video_path), stride=frame_stride)
 
-    with sv.VideoSink(str(output_dir / "annotated.mp4"), out_info) as sink:
+    sink_context = (
+        sv.VideoSink(str(output_dir / "annotated.mp4"), out_info)
+        if save_video else contextlib.nullcontext()
+    )
+
+    with sink_context as sink:
 
         for step, frame in enumerate(frames):
 
@@ -583,16 +639,16 @@ def analyze_video(
                 zone_counter.update(ids[confirmed], points[confirmed], seconds_per_step)
                 visits.update(ids, detections.xyxy, t, seconds_per_step, dwell_heat)
 
-            labels = (
-                [f"#{int(i)}" if i != -1 else "" for i in detections.tracker_id]
-                if detections.tracker_id is not None else []
-            )
-
-            annotated = draw_zones(frame, zones)
-            annotated = box_annotator.annotate(annotated, detections)
-            if labels:
-                annotated = label_annotator.annotate(annotated, detections, labels=labels)
-            sink.write_frame(annotated)
+            if save_video:
+                labels = (
+                    [f"#{int(i)}" if i != -1 else "" for i in detections.tracker_id]
+                    if detections.tracker_id is not None else []
+                )
+                annotated = draw_zones(frame, zones)
+                annotated = box_annotator.annotate(annotated, detections)
+                if labels:
+                    annotated = label_annotator.annotate(annotated, detections, labels=labels)
+                sink.write_frame(annotated)
 
             if progress_cb:
                 progress_cb(min(1.0, (step + 1) / total_steps))

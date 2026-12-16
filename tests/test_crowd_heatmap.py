@@ -223,3 +223,96 @@ def test_visitors_per_period_groups_by_first_seen_and_fills_gaps():
         {"period_start_s": 120, "visitors": 1, "avg_visit_s": 60.0, "avg_still_s": 20.0},
     ]
     assert visitors_per_period([], 60) == []
+
+
+def test_stride_for_rate_turns_frames_per_second_into_skip_count():
+    from crowd_heatmap import stride_for_rate
+    assert stride_for_rate(30, 2) == 15
+    assert stride_for_rate(25, 1) == 25
+    assert stride_for_rate(10, 30) == 1      # never below 1
+    assert stride_for_rate(0, 1) == 25       # unknown fps -> assume 25
+    with pytest.raises(ValueError):
+        stride_for_rate(30, 0)
+
+
+def test_analysis_without_annotated_video_is_allowed(tmp_path):
+    sv = pytest.importorskip("supervision")
+    import cv2
+    from crowd_heatmap import analyze_video
+
+    video = tmp_path / "v.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 10, (64, 48))
+    for _ in range(20):
+        writer.write(np.zeros((48, 64, 3), np.uint8))
+    writer.release()
+
+    class NoPeople:
+        threshold = 0.4
+
+        def detect(self, frame):
+            return sv.Detections.empty()
+
+    result = analyze_video(video, NoPeople(), tmp_path / "out", frame_stride=5, save_video=False)
+    assert result.frames_processed == 4
+    assert result.peak_count == 0
+    assert not (tmp_path / "out" / "annotated.mp4").exists()
+    assert (tmp_path / "out" / "heatmap.png").exists()
+
+
+def _fake_rfdetr(monkeypatch, inference_works: bool, cuda: bool = True):
+    """Stand-in rfdetr + torch modules so PersonDetector can be tested without the model."""
+    import types
+
+    calls = []
+
+    class FakePredictor:
+        def predict(self, image, threshold):
+            calls.append("fast")
+            return "fast-result"
+
+    class FakeModel:
+        def predict(self, image, threshold):
+            calls.append("normal")
+            return "normal-result"
+
+        def inference(self, **options):
+            if not inference_works:
+                raise RuntimeError("cannot compile here")
+            return FakePredictor()
+
+    rfdetr = types.ModuleType("rfdetr")
+    rfdetr.RFDETRNano = FakeModel
+    assets = types.ModuleType("rfdetr.assets")
+    coco = types.ModuleType("rfdetr.assets.coco_classes")
+    coco.COCO_CLASSES = {1: "person", 2: "bicycle"}
+    torch = types.ModuleType("torch")
+    torch.float16 = "float16"
+    torch.cuda = types.SimpleNamespace(is_available=lambda: cuda)
+
+    for name, module in [("rfdetr", rfdetr), ("rfdetr.assets", assets),
+                         ("rfdetr.assets.coco_classes", coco), ("torch", torch)]:
+        monkeypatch.setitem(sys.modules, name, module)
+    return calls
+
+
+def test_detector_uses_fast_gpu_mode_when_available(monkeypatch):
+    from crowd_heatmap import PersonDetector
+    _fake_rfdetr(monkeypatch, inference_works=True)
+    detector = PersonDetector("nano")
+    assert detector.mode.startswith("GPU, fast")
+    assert detector.person_class_id == 1
+    assert detector._predict(None, threshold=0.4) == "fast-result"
+
+
+def test_detector_falls_back_to_normal_mode_if_fast_mode_fails(monkeypatch):
+    from crowd_heatmap import PersonDetector
+    _fake_rfdetr(monkeypatch, inference_works=False)
+    detector = PersonDetector("nano")
+    assert detector.mode == "GPU"
+    assert detector._predict(None, threshold=0.4) == "normal-result"
+
+
+def test_detector_reports_cpu_when_no_gpu(monkeypatch):
+    from crowd_heatmap import PersonDetector
+    _fake_rfdetr(monkeypatch, inference_works=True, cuda=False)
+    assert PersonDetector("nano").mode.startswith("CPU")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from crowd_heatmap import (
     parse_zones,
     period_seconds,
     read_first_frame,
+    stride_for_rate,
     visitors_per_period,
 )
 
@@ -310,17 +312,21 @@ def _render_new_analysis(get_connection) -> None:
     uploaded = st.file_uploader("Store video", type=["mp4", "avi", "mov", "mkv"])
 
     col1, col2, col3 = st.columns(3)
-    stride = col1.slider(
-        "Check every Nth frame", 1, 30, 5,
-        help="Higher = faster, but less detail.",
+    rate = col1.select_slider(
+        "Frames to check per second of video", [0.5, 1, 2, 3, 5, 10], value=2,
+        help="Lower = faster. 1-2 is enough for heatmaps. Use 3-5 for more exact visitor counts.",
     )
     threshold = col2.slider(
         "Detection confidence", 0.1, 0.9, 0.4, 0.05,
         help="Lower finds more people but may add false boxes.",
     )
     size = col3.selectbox(
-        "Model size", ["nano", "small", "medium", "large"], index=1,
-        help="Bigger = more accurate, slower. 4 GB GPU (e.g. GTX 1650): nano or small.",
+        "Model size", ["nano", "small", "medium", "large"], index=0,
+        help="nano = fastest. Bigger = more accurate but slower.",
+    )
+
+    save_video = st.checkbox(
+        "Also make an annotated video with boxes (slower)", value=False,
     )
 
     zones_text = st.text_area(
@@ -367,18 +373,34 @@ def _render_new_analysis(get_connection) -> None:
     if st.button("Generate heatmap", type="primary"):
 
         detector = load_detector(size, threshold)
+        st.caption(f"Running on: {detector.mode}")
+
+        capture = cv2.VideoCapture(str(temp_video))
+        video_fps = capture.get(cv2.CAP_PROP_FPS) or 25
+        capture.release()
 
         run_dir = REPORTS_DIR / datetime.now().strftime("%Y%m%d_%H%M%S")
         progress = st.progress(0.0, text="Analysing video...")
+        started = time.time()
+
+        def show_progress(fraction: float) -> None:
+            elapsed = time.time() - started
+            if fraction > 0.02:
+                left = elapsed / fraction - elapsed
+                text = f"Analysing video... {fraction:.0%} - about {left / 60:.1f} min left"
+            else:
+                text = f"Analysing video... {fraction:.0%}"
+            progress.progress(fraction, text=text)
 
         try:
             result = analyze_video(
                 temp_video,
                 detector,
                 run_dir,
-                frame_stride=stride,
+                frame_stride=stride_for_rate(video_fps, rate),
                 zones_text=zones_text,
-                progress_cb=lambda p: progress.progress(p, text=f"Analysing video... {p:.0%}"),
+                progress_cb=show_progress,
+                save_video=save_video,
             )
         except Exception as error:
             progress.empty()
@@ -393,7 +415,10 @@ def _render_new_analysis(get_connection) -> None:
         }))
 
         save_report(get_connection, uploaded.name, result)
-        st.success(f"Done: {result.frames_processed} frames analysed.")
+        st.success(
+            f"Done: {result.frames_processed} frames analysed "
+            f"in {(time.time() - started) / 60:.1f} min."
+        )
 
         show_report(result.output_dir, {
             "peak_count": result.peak_count,
