@@ -175,8 +175,8 @@ def get_reports(get_connection) -> pd.DataFrame:
 # ============================================================
 
 @st.cache_resource(show_spinner="Loading person detection model (first time downloads it)...")
-def load_detector(size: str, threshold: float) -> PersonDetector:
-    return PersonDetector(size=size, threshold=threshold)
+def load_detector(size: str, threshold: float, small_people: bool = False) -> PersonDetector:
+    return PersonDetector(size=size, threshold=threshold, small_people=small_people)
 
 
 # ============================================================
@@ -376,6 +376,11 @@ def render_upload_form(get_connection) -> None:
         help="nano = fastest. Bigger = more accurate but slower.",
     )
 
+    small_people = st.checkbox(
+        "Small people mode - for top-view or far-away cameras (about 4-6x slower)",
+        value=False,
+        help="Also checks the frame in zoomed-in tiles so small people are found.",
+    )
     save_video = st.checkbox(
         "Also make an annotated video with boxes (slower)", value=False,
     )
@@ -416,7 +421,7 @@ def render_upload_form(get_connection) -> None:
 
     if st.button("Analyse recording", type="primary"):
 
-        detector = load_detector(size, threshold)
+        detector = load_detector(size, threshold, small_people)
         st.caption(f"Running on: {detector.mode}")
 
         capture = cv2.VideoCapture(str(temp_video))

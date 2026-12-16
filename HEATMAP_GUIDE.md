@@ -8,7 +8,7 @@
 | `store_report.py` | Combines cameras + a time range into one report, makes the PDF |
 | `store_pages.py` | Store Dashboard, Cameras & Uploads, Heatmap Report pages |
 | `app.py` | Grouped sidebar (Employee Attendance / Store Analytics / Settings) + the store pages |
-| `tests/` | 38 tests (no AI model needed) |
+| `tests/` | 40 tests (no AI model needed) |
 | `requirements-heatmap.txt` | Extra packages |
 | `.gitignore` | Keeps generated reports out of GitHub |
 
@@ -36,7 +36,7 @@ pip install -r requirements-heatmap.txt
 ```powershell
 python -m pytest tests -v
 ```
-Expected: `38 passed`.
+Expected: `40 passed`.
 
 ## 5. Start the dashboard
 ```powershell
@@ -64,6 +64,12 @@ Speed tips:
 - Leave "annotated video" off unless you need it.
 - Model "nano" is fastest. The page shows if it runs on the GPU.
 - Results are saved in `reports/crowd/` (not uploaded to GitHub).
+
+## Top-view or far cameras (people look small)
+
+- Tick **Small people mode** before analysing (about 4-6x slower)
+- Confidence: **0.3**
+- Model size: **small** or **medium**
 
 ## 6. Upload to GitHub
 ```powershell

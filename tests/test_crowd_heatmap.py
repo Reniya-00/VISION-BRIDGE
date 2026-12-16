@@ -344,3 +344,56 @@ def test_background_sample_plan_spreads_frames_and_respects_memory():
     assert background_sample_plan(7200, hd) == 7200 // 25      # 1 h at 2 fps -> 25 frames
     assert background_sample_plan(7200, 3840 * 2160 * 3) == 7200 // 8   # 4K -> fewer frames
     assert background_sample_plan(3, hd) == 1                  # short clip: every frame
+
+
+def test_heat_includes_people_the_tracker_leaves_out(tmp_path):
+    """Low-confidence people are not tracked, but must still appear in the heatmap and count."""
+    sv = pytest.importorskip("supervision")
+    import cv2
+    from crowd_heatmap import analyze_video
+
+    video = tmp_path / "v.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 10, (160, 120))
+    for _ in range(20):
+        writer.write(np.zeros((120, 160, 3), np.uint8))
+    writer.release()
+
+    class FaintPerson:
+        threshold = 0.4
+
+        def detect(self, frame):
+            return sv.Detections(
+                xyxy=np.array([[60, 20, 80, 100]], float),
+                confidence=np.array([0.1]),          # below the tracker's limit
+                class_id=np.array([1]),
+            )
+
+    result = analyze_video(video, FaintPerson(), tmp_path / "out", frame_stride=2, save_video=False)
+    assert result.peak_count == 1
+    minutes = np.load(tmp_path / "out" / "minutes.npz")
+    assert minutes["heat"].sum() > 0
+
+
+def test_small_people_mode_adds_people_found_in_tiles(monkeypatch):
+    sv = pytest.importorskip("supervision")
+    from crowd_heatmap import PersonDetector
+
+    _fake_rfdetr(monkeypatch, inference_works=False, cuda=False)
+
+    def predict(self, image, threshold):
+        height, width = image.shape[:2]
+        if width >= 640:                       # whole frame: person too small to see
+            return sv.Detections.empty()
+        return sv.Detections(                  # zoomed tile: person found
+            xyxy=np.array([[10, 10, 30, 60]], float),
+            confidence=np.array([0.8]),
+            class_id=np.array([1]),
+        )
+
+    monkeypatch.setattr(sys.modules["rfdetr"].RFDETRNano, "predict", predict)
+    frame = np.zeros((480, 640, 3), np.uint8)
+
+    assert len(PersonDetector("nano").detect(frame)) == 0
+    found = PersonDetector("nano", small_people=True).detect(frame)
+    assert len(found) >= 1
+    assert np.all(found.xyxy[:, 2] <= 640) and np.all(found.xyxy[:, 3] <= 480)

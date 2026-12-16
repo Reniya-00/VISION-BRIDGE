@@ -264,6 +264,15 @@ class MinuteHeat:
         if np.any(still):
             accumulate_footprints(dwell, boxes[np.asarray(still, bool)], weight=seconds_per_step)
 
+    def add_dwell(self, t: float, xyxy: np.ndarray, seconds_per_step: float) -> None:
+        """Adds only dwell heat (people standing still) for the minute containing t."""
+
+        if len(xyxy) == 0:
+            return
+        dwell = self._grid(self.dwell, int(t // 60))
+        boxes = np.asarray(xyxy, float) * self.scale
+        accumulate_footprints(dwell, boxes, weight=seconds_per_step)
+
     def save(self, path: Path) -> None:
 
         minutes = sorted(self.heat)
@@ -445,7 +454,13 @@ class PersonDetector:
     The model weights download automatically the first time.
     """
 
-    def __init__(self, size: str = "nano", threshold: float = 0.4, fast: bool = True):
+    def __init__(
+        self,
+        size: str = "nano",
+        threshold: float = 0.4,
+        fast: bool = True,
+        small_people: bool = False,
+    ):
 
         import rfdetr
         import torch
@@ -471,6 +486,7 @@ class PersonDetector:
 
         self.model = getattr(rfdetr, model_classes[size])()
         self.threshold = threshold
+        self.small_people = small_people
         self._predict = self.model.predict
 
         on_gpu = torch.cuda.is_available()
@@ -517,10 +533,45 @@ class PersonDetector:
     def detect(self, frame_bgr: np.ndarray):
         """Returns supervision.Detections containing only people."""
 
-        frame_rgb = frame_bgr[:, :, ::-1].copy()
-        detections = self._predict(frame_rgb, threshold=self.threshold)
+        detections = self._detect_people(frame_bgr)
 
+        if self.small_people:
+            detections = self._add_tile_detections(frame_bgr, detections)
+
+        return detections
+
+    def _detect_people(self, image_bgr: np.ndarray):
+
+        image_rgb = image_bgr[:, :, ::-1].copy()
+        detections = self._predict(image_rgb, threshold=self.threshold)
         return detections[detections.class_id == self.person_class_id]
+
+    def _add_tile_detections(self, frame_bgr: np.ndarray, full_frame):
+        """
+        Small people mode (top view / far cameras): also look at the frame in
+        overlapping tiles, so small people are seen bigger, then merge the
+        results with the whole-frame detections. About 4-6x slower.
+        """
+
+        import supervision as sv
+
+        height, width = frame_bgr.shape[:2]
+        tile_w = max(320, width // 2 + width // 10)
+        tile_h = max(320, height // 2 + height // 10)
+        overlap = (min(tile_w // 4, width // 5), min(tile_h // 4, height // 5))
+
+        slicer = sv.InferenceSlicer(
+            callback=self._detect_people,
+            slice_wh=(tile_w, tile_h),
+            overlap_wh=overlap,
+            iou_threshold=0.5,
+        )
+        tiles = slicer(frame_bgr)
+
+        merged = sv.Detections.merge([full_frame, tiles])
+        if len(merged) == 0:
+            return merged
+        return merged.with_nms(threshold=0.5, class_agnostic=True)
 
 
 # ============================================================
@@ -573,6 +624,8 @@ class _Tracker:
                 frame_rate=frame_rate,
                 track_activation_threshold=threshold,
                 minimum_consecutive_frames=1,
+                # default 0.6 would leave people at 0.4-0.6 confidence untracked
+                high_conf_det_threshold=threshold,
             )
             self._update = self._tracker.update
 
@@ -706,14 +759,19 @@ def analyze_video(
             if step % keep_every == 0:
                 background_frames.append(frame.copy())
 
-            detections = detector.detect(frame)
-            detections = tracker.update(detections)
+            # Heat and people-count use every detected person, straight from
+            # the model. The tracker is only used for IDs (visits, zones, dwell),
+            # so a person the tracker hasn't confirmed yet still shows as heat.
+            raw = detector.detect(frame)
+            raw_boxes = np.asarray(raw.xyxy, dtype=float).reshape(-1, 4)
 
-            points = foot_points(detections.xyxy)
-            accumulate_footprints(heat, detections.xyxy)
-
+            accumulate_footprints(heat, raw_boxes)
             t = step * seconds_per_step
-            timeline.append((t, len(detections)))
+            timeline.append((t, len(raw_boxes)))
+            minute_heat.add(t, raw_boxes, np.zeros(len(raw_boxes), bool), seconds_per_step)
+
+            detections = tracker.update(raw)
+            points = foot_points(detections.xyxy)
 
             if detections.tracker_id is not None and len(detections):
                 ids = np.asarray(detections.tracker_id)
@@ -721,9 +779,7 @@ def analyze_video(
                 all_ids.update(int(i) for i in ids[confirmed])
                 zone_counter.update(ids[confirmed], points[confirmed], seconds_per_step)
                 still = visits.update(ids, detections.xyxy, t, seconds_per_step, dwell_heat)
-                minute_heat.add(t, detections.xyxy, still, seconds_per_step)
-            else:
-                minute_heat.add(t, np.zeros((0, 4)), np.zeros(0, bool), seconds_per_step)
+                minute_heat.add_dwell(t, np.asarray(detections.xyxy)[np.asarray(still, bool)], seconds_per_step)
 
             if save_video:
                 labels = (
