@@ -49,89 +49,12 @@ st.set_page_config(
 # 2. CORPORATE DESIGN
 # ============================================================
 
-st.markdown("""
-<style>
-.stApp {
-    background: #F3F6FB;
-    color: #17243B;
-}
+from theme import colors as theme_colors, css as theme_css
 
-[data-testid="stSidebar"] {
-    background: #10213D;
-}
+THEME = theme_colors()
 
-[data-testid="stSidebar"] * {
-    color: #FFFFFF !important;
-}
-
-[data-testid="stSidebar"] hr {
-    border-color: #314663;
-}
-
-h1, h2, h3 {
-    color: #142B50;
-}
-
-.hero {
-    background: linear-gradient(120deg, #10284D, #1D5599);
-    padding: 26px;
-    border-radius: 16px;
-    color: white;
-    margin-bottom: 22px;
-}
-
-.hero h2 {
-    color: white;
-    margin: 0;
-}
-
-.hero p {
-    color: #D9E8FA;
-    margin-top: 8px;
-}
-
-div[data-testid="stMetric"] {
-    background: white;
-    border: 1px solid #E1E8F0;
-    border-radius: 13px;
-    padding: 17px;
-}
-
-div[data-testid="stMetricLabel"] {
-    color: #60718A;
-}
-
-div[data-testid="stMetricValue"] {
-    color: #143D75;
-}
-
-.stButton button {
-    border-radius: 8px;
-}
-
-div.stButton > button[kind="primary"] {
-    background: #1753A3;
-    border: none;
-    color: white;
-}
-
-div.stButton > button[kind="primary"]:hover {
-    background: #103D7B;
-    color: white;
-}
-
-[data-testid="stDataFrame"] {
-    border-radius: 10px;
-}
-
-.footer {
-    text-align: center;
-    padding: 20px;
-    color: #73829A;
-    font-size: 13px;
-}
-</style>
-""", unsafe_allow_html=True)
+# Colours live in theme.py - change ACTIVE_THEME there.
+st.markdown(theme_css(), unsafe_allow_html=True)
 
 
 # ============================================================
@@ -1715,7 +1638,7 @@ elif page == "Analytics":
             x="department",
             y="Attendance Records",
             title="Attendance by Department",
-            color_discrete_sequence=["#1D5599"]
+            color_discrete_sequence=[THEME["accent"]]
         )
 
         st.plotly_chart(
@@ -1854,9 +1777,9 @@ elif page == "System Health":
 st.divider()
 
 st.markdown(
-    """
+    f"""
     <div class="footer">
-        <h3 style="color:#1753A3;">VISIONBRIDGE</h3>
+        <h3 style="color:{THEME['accent']};">VISIONBRIDGE</h3>
         <p>
         Driven by AI, Powered by Robotics
         </p>
