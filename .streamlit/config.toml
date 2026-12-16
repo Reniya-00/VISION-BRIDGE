@@ -2,3 +2,7 @@
 # Keep it the same as the "accent" of ACTIVE_THEME in theme.py.
 [theme]
 primaryColor = "#7C3AED"
+
+# Allow long CCTV recordings (MB)
+[server]
+maxUploadSize = 2000

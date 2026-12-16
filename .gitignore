@@ -1,3 +1,6 @@
 reports/
 __pycache__/
 *.pyc
+.venv/
+database/
+models/

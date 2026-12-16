@@ -1,0 +1,13 @@
+# Vision Bridge - all packages (attendance + store analytics)
+# Install PyTorch first (GPU or CPU build), see HEATMAP_GUIDE.md / DEPLOY_AWS.md
+streamlit
+streamlit-webrtc
+av
+opencv-python
+numpy
+pandas
+plotly
+matplotlib
+rfdetr
+supervision
+trackers
