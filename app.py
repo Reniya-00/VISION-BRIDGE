@@ -965,28 +965,54 @@ with st.sidebar:
     )
 
     st.caption(
-        "AI-Powered Attendance Management"
+        "AI Attendance & Store Analytics"
     )
 
     st.divider()
 
-    page = st.radio(
-        "NAVIGATION",
-        [
-            "Overview",
-            "Live Attendance",
-            "Employees",
-            "Register Employee",
-            "Attendance Records",
-            "Unknown Visitors",
-            "Analytics",
-            "Crowd Heatmap",
-            "System Health"
-        ],
-        label_visibility="collapsed"
-    )
 
-    st.divider()
+# Grouped navigation (shown at the top of the sidebar).
+# Each entry only sets `page`; the page contents are the sections below.
+
+NAVIGATION = {
+    "Employee Attendance": [
+        ("Overview", ":material/dashboard:"),
+        ("Live Attendance", ":material/videocam:"),
+        ("Employees", ":material/badge:"),
+        ("Register Employee", ":material/person_add:"),
+        ("Attendance Records", ":material/event_available:"),
+        ("Unknown Visitors", ":material/person_search:"),
+        ("Analytics", ":material/insights:"),
+    ],
+    "Store Analytics": [
+        ("Store Dashboard", ":material/storefront:"),
+        ("Cameras & Uploads", ":material/photo_camera:"),
+        ("Heatmap Report", ":material/local_fire_department:"),
+    ],
+    "Settings": [
+        ("System Health", ":material/monitor_heart:"),
+    ],
+}
+
+
+def _nav_page(title, icon):
+
+    def show():
+        pass
+
+    url = title.lower().replace(" & ", "-").replace(" ", "-")
+    return st.Page(show, title=title, icon=icon, url_path=url)
+
+
+selected_page = st.navigation({
+    section: [_nav_page(title, icon) for title, icon in items]
+    for section, items in NAVIGATION.items()
+})
+selected_page.run()
+page = selected_page.title
+
+
+with st.sidebar:
 
     st.caption(
         "Driven by AI, Powered by Robotics"
@@ -1004,7 +1030,7 @@ with left:
     st.title("VisionBridge")
 
     st.caption(
-        "Intelligent Employee Attendance | AIibotics"
+        "Employee Attendance & Store Analytics | AIibotics"
     )
 
 with right:
@@ -1719,14 +1745,28 @@ elif page == "Analytics":
 
 
 # ============================================================
-# 15b. CROWD HEATMAP (supermarket)
+# 15b. STORE ANALYTICS (supermarket crowd heatmaps)
 # ============================================================
 
-elif page == "Crowd Heatmap":
+elif page == "Store Dashboard":
 
-    from crowd_page import render_crowd_heatmap_page
+    from store_pages import render_store_dashboard
 
-    render_crowd_heatmap_page(get_connection)
+    render_store_dashboard(get_connection)
+
+
+elif page == "Cameras & Uploads":
+
+    from store_pages import render_cameras_page
+
+    render_cameras_page(get_connection)
+
+
+elif page == "Heatmap Report":
+
+    from store_pages import render_heatmap_report
+
+    render_heatmap_report(get_connection)
 
 
 # ============================================================

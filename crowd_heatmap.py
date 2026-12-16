@@ -151,11 +151,15 @@ class VisitTracker:
         t: float,
         seconds_per_step: float,
         dwell_heat: np.ndarray,
-    ) -> None:
+    ) -> np.ndarray:
+        """Returns a True/False array: which people were standing still in this step."""
 
         points = foot_points(xyxy)
+        still_mask = np.zeros(len(points), dtype=bool)
 
-        for track_id, box, point in zip(np.asarray(tracker_ids), np.asarray(xyxy, float), points):
+        for row, (track_id, box, point) in enumerate(
+            zip(np.asarray(tracker_ids), np.asarray(xyxy, float), points)
+        ):
 
             track_id = int(track_id)
             if track_id == -1:
@@ -169,8 +173,11 @@ class VisitTracker:
             if previous is not None and is_still(previous, point, box[2] - box[0], seconds_per_step):
                 self.still_seconds[track_id] += seconds_per_step
                 accumulate_footprints(dwell_heat, box[None, :], weight=seconds_per_step)
+                still_mask[row] = True
 
             self._last_point[track_id] = point
+
+        return still_mask
 
     def rows(self, seconds_per_step: float) -> list[dict]:
 
@@ -221,6 +228,53 @@ def visitors_per_period(visits: list[dict], period_s: int) -> list[dict]:
         })
 
     return rows
+
+
+class MinuteHeat:
+    """
+    Small heat grids, one per minute of video, so reports can later combine
+    any time range (e.g. 17:00-20:00) without processing the video again.
+    """
+
+    GRID_WIDTH = 320
+
+    def __init__(self, width: int, height: int):
+        self.scale = min(1.0, self.GRID_WIDTH / width)
+        self.shape = (max(1, round(height * self.scale)), max(1, round(width * self.scale)))
+        self.heat: dict[int, np.ndarray] = {}
+        self.dwell: dict[int, np.ndarray] = {}
+
+    def _grid(self, store: dict, minute: int) -> np.ndarray:
+        if minute not in store:
+            store[minute] = np.zeros(self.shape, dtype=np.float32)
+        return store[minute]
+
+    def add(self, t: float, xyxy: np.ndarray, still: np.ndarray, seconds_per_step: float) -> None:
+
+        minute = int(t // 60)
+        heat = self._grid(self.heat, minute)     # create the minute even if empty
+        dwell = self._grid(self.dwell, minute)
+
+        if len(xyxy) == 0:
+            return
+
+        boxes = np.asarray(xyxy, float) * self.scale
+        accumulate_footprints(heat, boxes)
+
+        if np.any(still):
+            accumulate_footprints(dwell, boxes[np.asarray(still, bool)], weight=seconds_per_step)
+
+    def save(self, path: Path) -> None:
+
+        minutes = sorted(self.heat)
+        empty = np.zeros((0, *self.shape), dtype=np.float32)
+
+        np.savez_compressed(
+            path,
+            minutes=np.array(minutes, dtype=np.int32),
+            heat=np.stack([self.heat[m] for m in minutes]) if minutes else empty,
+            dwell=np.stack([self.dwell[m] for m in minutes]) if minutes else empty,
+        )
 
 
 # ============================================================
@@ -592,6 +646,7 @@ def analyze_video(
     heat = np.zeros((info.height, info.width), dtype=np.float32)
     dwell_heat = np.zeros((info.height, info.width), dtype=np.float32)
     visits = VisitTracker()
+    minute_heat = MinuteHeat(info.width, info.height)
     timeline: list[tuple[float, int]] = []
     all_ids: set[int] = set()
     background = None
@@ -637,7 +692,10 @@ def analyze_video(
                 confirmed = ids != -1
                 all_ids.update(int(i) for i in ids[confirmed])
                 zone_counter.update(ids[confirmed], points[confirmed], seconds_per_step)
-                visits.update(ids, detections.xyxy, t, seconds_per_step, dwell_heat)
+                still = visits.update(ids, detections.xyxy, t, seconds_per_step, dwell_heat)
+                minute_heat.add(t, detections.xyxy, still, seconds_per_step)
+            else:
+                minute_heat.add(t, np.zeros((0, 4)), np.zeros(0, bool), seconds_per_step)
 
             if save_video:
                 labels = (
@@ -666,6 +724,9 @@ def analyze_video(
     ]:
         image = draw_zones(render_heatmap(grid, background, style), zones)
         cv2.imwrite(str(output_dir / name), image)
+
+    minute_heat.save(output_dir / "minutes.npz")
+    cv2.imwrite(str(output_dir / "background.jpg"), background)
 
     visit_rows = visits.rows(seconds_per_step)
 

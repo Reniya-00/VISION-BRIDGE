@@ -1,7 +1,6 @@
 """
-VisionBridge - "Crowd Heatmap" dashboard page.
-
-Called from app.py:  render_crowd_heatmap_page(get_connection)
+VisionBridge - camera recordings: database, upload + analysis form,
+and the result view of a single recording. Used by store_pages.py.
 """
 
 from __future__ import annotations
@@ -44,11 +43,20 @@ Checkout: 60, 70, 100, 100"""
 # DATABASE
 # ============================================================
 
-def initialize_crowd_reports_table(get_connection) -> None:
+def initialize_store_tables(get_connection) -> None:
+    """Cameras + analysed recordings. Safe to call every time (adds missing columns)."""
 
     conn = get_connection()
 
     try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS cameras (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                location TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS crowd_reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -63,13 +71,52 @@ def initialize_crowd_reports_table(get_connection) -> None:
                 output_dir TEXT NOT NULL
             )
         """)
+
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(crowd_reports)")}
+        if "camera_id" not in existing:
+            conn.execute("ALTER TABLE crowd_reports ADD COLUMN camera_id INTEGER")
+        if "recording_start" not in existing:
+            conn.execute("ALTER TABLE crowd_reports ADD COLUMN recording_start TEXT")
+
         conn.commit()
 
     finally:
         conn.close()
 
 
-def save_report(get_connection, video_name: str, result) -> int:
+def add_camera(get_connection, name: str, location: str) -> None:
+
+    conn = get_connection()
+
+    try:
+        conn.execute(
+            "INSERT INTO cameras (name, location, created_at) VALUES (?, ?, ?)",
+            (name.strip(), location.strip(), datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+
+    finally:
+        conn.close()
+
+
+def get_cameras(get_connection) -> pd.DataFrame:
+
+    conn = get_connection()
+
+    try:
+        return pd.read_sql_query("SELECT * FROM cameras ORDER BY name", conn)
+
+    finally:
+        conn.close()
+
+
+def save_report(
+    get_connection,
+    video_name: str,
+    result,
+    camera_id: int | None = None,
+    recording_start: datetime | None = None,
+) -> int:
 
     conn = get_connection()
 
@@ -78,8 +125,9 @@ def save_report(get_connection, video_name: str, result) -> int:
             """
             INSERT INTO crowd_reports (
                 created_at, video_name, duration_s, frames_processed,
-                unique_people, peak_count, peak_time_s, avg_count, output_dir
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                unique_people, peak_count, peak_time_s, avg_count, output_dir,
+                camera_id, recording_start
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -91,6 +139,8 @@ def save_report(get_connection, video_name: str, result) -> int:
                 result.peak_time_s,
                 result.avg_count,
                 str(result.output_dir),
+                camera_id,
+                recording_start.isoformat() if recording_start else None,
             ),
         )
         conn.commit()
@@ -101,12 +151,18 @@ def save_report(get_connection, video_name: str, result) -> int:
 
 
 def get_reports(get_connection) -> pd.DataFrame:
+    """All analysed recordings, newest first, with their camera name."""
 
     conn = get_connection()
 
     try:
         return pd.read_sql_query(
-            "SELECT * FROM crowd_reports ORDER BY id DESC",
+            """
+            SELECT r.*, c.name AS camera_name
+            FROM crowd_reports r
+            LEFT JOIN cameras c ON r.camera_id = c.id
+            ORDER BY COALESCE(r.recording_start, r.created_at) DESC
+            """,
             conn,
         )
 
@@ -288,28 +344,23 @@ def show_report(output_dir: Path, summary: dict, key: str) -> None:
 # PAGE
 # ============================================================
 
-def render_crowd_heatmap_page(get_connection) -> None:
+def render_upload_form(get_connection) -> None:
+    """Upload one camera's recording and analyse it."""
 
-    initialize_crowd_reports_table(get_connection)
+    cameras = get_cameras(get_connection)
 
-    st.markdown("## Crowd Heatmap")
-    st.caption(
-        "Upload a store CCTV video to see where customers crowd and when it is busiest. "
-        "Only positions are used, no faces are stored."
-    )
+    if cameras.empty:
+        st.info("Add a camera first (above).")
+        return
 
-    new_tab, history_tab = st.tabs(["New analysis", "Past reports"])
+    cam_col, day_col, time_col = st.columns(3)
+    camera_name = cam_col.selectbox("Camera", cameras["name"].tolist())
+    day = day_col.date_input("Recording date")
+    clock = time_col.time_input("Recording start time", step=60)
+    recording_start = datetime.combine(day, clock)
+    camera_id = int(cameras.loc[cameras["name"] == camera_name, "id"].iloc[0])
 
-    with new_tab:
-        _render_new_analysis(get_connection)
-
-    with history_tab:
-        _render_history(get_connection)
-
-
-def _render_new_analysis(get_connection) -> None:
-
-    uploaded = st.file_uploader("Store video", type=["mp4", "avi", "mov", "mkv"])
+    uploaded = st.file_uploader("Recording from this camera", type=["mp4", "avi", "mov", "mkv"])
 
     col1, col2, col3 = st.columns(3)
     rate = col1.select_slider(
@@ -334,13 +385,6 @@ def _render_new_analysis(get_connection) -> None:
         placeholder=ZONE_EXAMPLE,
         height=110,
     )
-
-    recording_start = None
-    if st.checkbox("I know when this video was recorded (shows real clock times)"):
-        d_col, t_col = st.columns(2)
-        day = d_col.date_input("Recording date")
-        clock = t_col.time_input("Recording start time")
-        recording_start = datetime.combine(day, clock)
 
     if uploaded is None:
         st.info("Upload a video to start.")
@@ -370,7 +414,7 @@ def _render_new_analysis(get_connection) -> None:
         **WIDE,
     )
 
-    if st.button("Generate heatmap", type="primary"):
+    if st.button("Analyse recording", type="primary"):
 
         detector = load_detector(size, threshold)
         st.caption(f"Running on: {detector.mode}")
@@ -410,11 +454,12 @@ def _render_new_analysis(get_connection) -> None:
         progress.empty()
 
         (result.output_dir / "meta.json").write_text(json.dumps({
-            "recording_start": recording_start.isoformat() if recording_start else None,
+            "recording_start": recording_start.isoformat(),
             "video_name": uploaded.name,
+            "camera": camera_name,
         }))
 
-        save_report(get_connection, uploaded.name, result)
+        save_report(get_connection, uploaded.name, result, camera_id, recording_start)
         st.success(
             f"Done: {result.frames_processed} frames analysed "
             f"in {(time.time() - started) / 60:.1f} min."
@@ -428,23 +473,34 @@ def _render_new_analysis(get_connection) -> None:
         }, key="new")
 
 
-def _render_history(get_connection) -> None:
+def render_recordings(get_connection) -> None:
+    """List of analysed recordings; open one to see its own results."""
 
     reports = get_reports(get_connection)
 
     if reports.empty:
-        st.info("No reports yet.")
+        st.info("No recordings analysed yet.")
         return
 
+    view = pd.DataFrame({
+        "Camera": reports["camera_name"].fillna("(no camera)"),
+        "Recorded": reports["recording_start"].fillna("unknown"),
+        "Length (min)": (reports["duration_s"] / 60).round(1),
+        "Visitors": reports["unique_people"],
+        "Peak people": reports["peak_count"],
+        "File": reports["video_name"],
+    })
+    st.dataframe(view, hide_index=True, **WIDE)
+
     labels = [
-        f'#{row.id} - {row.video_name} - {row.created_at}'
+        f'#{row.id} - {row.camera_name or "(no camera)"} - {row.recording_start or row.created_at}'
         for row in reports.itertuples()
     ]
-    choice = st.selectbox("Choose a report", labels)
+    choice = st.selectbox("Open a recording", labels)
     row = reports.iloc[labels.index(choice)]
 
     if not Path(row["output_dir"]).exists():
-        st.warning("The files for this report were deleted.")
+        st.warning("The files for this recording were deleted.")
         return
 
-    show_report(row["output_dir"], row.to_dict(), key=f"history_{row['id']}")
+    show_report(row["output_dir"], row.to_dict(), key=f"recording_{row['id']}")
